@@ -1,11 +1,14 @@
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
+using BTAudioBridge.Core.Audio;
 using BTAudioBridge.Core.Devices;
 using BTAudioBridge.Core.Logging;
 
@@ -13,13 +16,16 @@ namespace BTAudioBridge;
 
 /// <summary>
 /// 设置窗口：设备卡片列表（状态点、设备名、状态文本、自动连接开关、主操作、↻ 重连、逐设备音量与
-/// “音量暂未生效”提示）、空状态、刷新与页脚（开机自启、全部断开、打开蓝牙设置、托盘提示）。
+/// 增益输入与“音量/增益暂未生效”提示）、空状态、刷新与页脚（开机自启、全部断开、打开蓝牙设置、
+/// 托盘提示）。
 /// DataContext 是 <see cref="DeviceCoordinator"/>，所有绑定均为 OneWay；按钮/开关/滑块只调用
 /// Coordinator 的命令方法（<c>ConnectAsync</c>/<c>DisconnectAsync</c>/<c>ReconnectAsync</c>/
-/// <c>DisconnectAllAsync</c>/<c>SetAutoConnect</c>/<c>SetVolume</c>/<c>RefreshDevices</c>），不在窗口里
-/// 直接改 ViewModel 状态，异常只写 <see cref="AppLog"/>、绝不抛到 UI。关闭与最小化隐藏到托盘，只有
-/// App 的 <see cref="AllowClose"/> 才真正关闭；显示/隐藏由 <see cref="App.ShowSettings"/> 驱动；
-/// 启动状态由 App 通过 <see cref="SetStartupState"/> 回写真实值。
+/// <c>DisconnectAllAsync</c>/<c>SetAutoConnect</c>/<c>SetVolume</c>/<c>SetGain</c>/<c>RefreshDevices</c>），
+/// 不在窗口里直接改 ViewModel 状态，异常只写 <see cref="AppLog"/>、绝不抛到 UI。增益输入框按 Enter
+/// 或失焦提交、Esc 恢复当前值；文本经解析与 <see cref="AudioGain.Normalize"/> 后调用
+/// <see cref="DeviceCoordinator.SetGain"/>，并把输入框回写为当前行（已归一化）的值，非法输入不会显示成
+/// 已生效。关闭与最小化隐藏到托盘，只有 App 的 <see cref="AllowClose"/> 才真正关闭；显示/隐藏由
+/// <see cref="App.ShowSettings"/> 驱动；启动状态由 App 通过 <see cref="SetStartupState"/> 回写真实值。
 /// </summary>
 public partial class MainWindow : Window
 {
@@ -182,7 +188,7 @@ public partial class MainWindow : Window
     }
 
     // ---------------------------------------------------------------------
-    // 设备行：主操作 / 重连 / 自动连接 / 音量
+    // 设备行：主操作 / 重连 / 自动连接 / 音量 / 增益
     // ---------------------------------------------------------------------
 
     private async void OnPrimaryActionClick(object sender, RoutedEventArgs e)
@@ -277,6 +283,136 @@ public partial class MainWindow : Window
             // 应用失败时把滑块拨回 ViewModel 的真实值（保留 OneWay 绑定），避免界面显示未生效的音量。
             slider.SetCurrentValue(RangeBase.ValueProperty, (double)row.VolumePercent);
         }
+    }
+
+    /// <summary>
+    /// 增益输入框按键：Enter 提交，Esc 放弃未提交的输入并恢复当前行的增益（0–24 dB，0.5 dB 步进）。
+    /// 失焦提交由 <see cref="OnGainTextLostFocus"/> 处理；两者都不会把文本直接写回 ViewModel。
+    /// </summary>
+    private void OnGainTextKeyDown(object sender, KeyEventArgs e)
+    {
+        if (sender is not TextBox textBox || textBox.DataContext is not DeviceRowViewModel row)
+        {
+            return;
+        }
+
+        if (e.Key == Key.Enter)
+        {
+            CommitGainText(textBox, row);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            // 丢弃未提交的输入，恢复为行当前值；随后的失焦会看到已规范的文本，不会提交旧值。
+            SetGainText(textBox, row.GainDb);
+            e.Handled = true;
+        }
+    }
+
+    /// <summary>
+    /// 增益输入框失焦：提交用户输入（与 Enter 相同的解析/归一化/回退路径）。应用/持久化失败或输入非法时
+    /// 恢复为当前行的值，绝不把非法值显示成已生效。
+    /// </summary>
+    private void OnGainTextLostFocus(object sender, RoutedEventArgs e)
+    {
+        if (sender is not TextBox textBox || textBox.DataContext is not DeviceRowViewModel row)
+        {
+            return;
+        }
+
+        CommitGainText(textBox, row);
+    }
+
+    /// <summary>
+    /// 把增益输入框的文本提交给协调器：解析失败时恢复当前值并记录日志；合法输入经
+    /// <see cref="AudioGain.Normalize"/> 归一化，仅在值变化时调用 <see cref="DeviceCoordinator.SetGain"/>
+    /// （所以 Enter 后的失焦不会重复提交）。无论是否变化，最后都把输入框回写为行当前值，让
+    /// “24.5 → 24.0”、“8,5 → 8.5”、“+8 → 8.0”这类输入显示规范化后的实际值。
+    /// </summary>
+    private void CommitGainText(TextBox textBox, DeviceRowViewModel row)
+    {
+        var input = textBox.Text;
+        if (!TryParseGainInput(input, out var parsed))
+        {
+            if (!string.Equals(input, AudioGain.Format(row.GainDb), StringComparison.Ordinal))
+            {
+                AppLog.Write($"忽略非法增益输入：{row.Name}：[{input}]，恢复为 {AudioGain.Format(row.GainDb)} dB");
+            }
+
+            SetGainText(textBox, row.GainDb);
+            return;
+        }
+
+        var normalized = AudioGain.Normalize(parsed);
+        if (normalized != row.GainDb)
+        {
+            try
+            {
+                _coordinator.SetGain(row.Id, normalized);
+            }
+            catch (Exception ex)
+            {
+                // 协调器自身已记录并吞掉大部分失败；这里兜底任何意外异常，绝不抛到 UI 线程。
+                AppLog.Write($"设置增益失败：{row.Name}：{ex.GetType().Name}: {ex.Message}");
+                SetGainText(textBox, row.GainDb);
+                return;
+            }
+        }
+
+        // 以协调器同步回写的当前行为准：成功时是归一化后的值；未知设备/被忽略时仍是旧值，不会假装生效。
+        SetGainText(textBox, row.GainDb);
+    }
+
+    /// <summary>
+    /// 把增益输入框的文本设为 <paramref name="gainDb"/> 的规范显示（"0.0"，不随当前区域设置变化）。
+    /// 使用 <see cref="TextBox.SetCurrentValue"/>，保留 Text 的 OneWay 绑定（直接赋 Text 会清掉绑定）。
+    /// </summary>
+    private static void SetGainText(TextBox textBox, double gainDb)
+    {
+        textBox.SetCurrentValue(TextBox.TextProperty, AudioGain.Format(gainDb));
+    }
+
+    /// <summary>
+    /// 解析增益输入：允许首尾空白、可选正负号、小数点或逗号（“8.5”与“8,5”都表示 8.5），不接受指数
+    /// 记法、千分位、NaN/Infinity 或其他文本。越界值由 <see cref="AudioGain.Normalize"/> 钳制/取整
+    /// （如“24.5”→24.0、“-1”→0.0）；空串、非数字、溢出等直接判为非法，由调用方回退当前值。
+    /// </summary>
+    private static bool TryParseGainInput(string? text, out double gainDb)
+    {
+        gainDb = 0d;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
+
+        var trimmed = text.Trim();
+
+        // 逗号与点都按小数点处理（不依赖当前 UI 区域设置）；同时出现两种分隔符视为歧义输入。
+        if (trimmed.IndexOf(',') >= 0)
+        {
+            if (trimmed.IndexOf('.') >= 0)
+            {
+                return false;
+            }
+
+            trimmed = trimmed.Replace(',', '.');
+        }
+
+        // 只接受普通十进制数：可选符号 + 数字/小数点。禁止指数记法（如 1e999 → 溢出）、千分位和
+        // NaN/Infinity 记号，避免这类“能解析”的输入被悄悄钳制成 24 或 0。
+        if (!double.TryParse(
+                trimmed,
+                NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture,
+                out var value)
+            || double.IsNaN(value)
+            || double.IsInfinity(value))
+        {
+            return false;
+        }
+
+        gainDb = value;
+        return true;
     }
 
     // ---------------------------------------------------------------------

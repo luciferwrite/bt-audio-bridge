@@ -2,9 +2,9 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <!--
         控件样式（不含颜色值）：所有颜色都通过 DynamicResource 引用 Light.xaml / Dark.xaml 中的键，
-        因此切换主题字典后按钮、开关、滑块、卡片与滚动条会随之即时更新。样式键：Card、PrimaryButton、
-        SecondaryButton、IconButton、LinkButton、Switch（ToggleButton）、Slider。滚动条与 ToolTip 使用
-        隐式样式，仅服务于本应用。
+        因此切换主题字典后按钮、开关、滑块、增益输入框、卡片与滚动条会随之即时更新。样式键：Card、
+        PrimaryButton、SecondaryButton、IconButton、LinkButton、Switch（ToggleButton）、Slider、
+        GainTextBox。滚动条与 ToolTip 使用隐式样式，仅服务于本应用。
     -->
 
     <!-- 卡片容器 -->
@@ -289,6 +289,55 @@
                         </Track>
                     </Grid>
                     <ControlTemplate.Triggers>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 增益输入框：卡片上的单行 dB 数字输入（右对齐）。底色用窗口背景色形成轻微凹陷感，悬停/聚焦时
+         只换边框颜色（聚焦为强调色），避免边框变粗导致文字跳动；保留 TextBox 的编辑/选区/键盘行为。
+         注意：Padding 由 TextBox 内部的 TextBoxView 应用，模板里的 ScrollViewer 不能再绑定
+         Margin=Padding，否则右对齐会失效（实测文字落在中间）；这里只保留 PART_ContentHost。 -->
+    <Style x:Key="GainTextBox" TargetType="{x:Type TextBox}">
+        <Setter Property="Foreground" Value="{DynamicResource TextBrush}"/>
+        <Setter Property="Background" Value="{DynamicResource BackgroundBrush}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderBrush}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Padding" Value="7,0"/>
+        <Setter Property="Height" Value="28"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="TextAlignment" Value="Right"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="CaretBrush" Value="{DynamicResource TextBrush}"/>
+        <Setter Property="SelectionBrush" Value="{DynamicResource AccentBrush}"/>
+        <Setter Property="SelectionTextBrush" Value="{DynamicResource OnAccentBrush}"/>
+        <Setter Property="SnapsToDevicePixels" Value="True"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="{x:Type TextBox}">
+                    <Border x:Name="Root"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="6"
+                            SnapsToDevicePixels="True">
+                        <ScrollViewer x:Name="PART_ContentHost"
+                                      VerticalAlignment="Center"
+                                      Focusable="False"
+                                      HorizontalScrollBarVisibility="Hidden"
+                                      VerticalScrollBarVisibility="Hidden"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource ScrollBarThumbBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Root" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                        </Trigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Opacity" Value="0.45"/>
                         </Trigger>
