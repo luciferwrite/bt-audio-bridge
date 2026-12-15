@@ -1,9 +1,9 @@
-# 蓝牙声桥逐设备增益（dB）验证报告
+﻿# 蓝牙声桥逐设备增益（dB）验证报告
 
 - 日期：2026-12-15
 - 版本：**1.1.0**（win-x64 自包含）
 - 功能提交：`81c12bd`（Core 端点增益）、`d43b826`（协调器/调度器）、`99a5de8`（设置窗口手动 dB 输入）、`bd4f864`（版本/README/本报告/计划）；最终合并/发布提交见 `git log` 最新
-- 发布包：`dist/BTAudioBridge-1.1.0-win-x64.zip`（284 个条目 / **75,194,415 字节**）；`dist/BTAudioBridge` 284 个文件 / 约 181.3 MB
+- 发布包：`dist/BTAudioBridge-1.1.0-win-x64.zip`（284 个条目 / **75,194,439 字节**）；`dist/BTAudioBridge` 284 个文件 / 约 181.3 MB
 - 设计：`docs/superpowers/specs/2026-12-15-bt-audio-bridge-gain-design.md`
 - 计划：`docs/superpowers/plans/2026-12-15-bt-audio-bridge-gain.md`
 - 基线：v1.0.0 验证报告 `2026-12-15-bt-audio-bridge-verification.md`
@@ -62,3 +62,4 @@
 ## 6. 结论
 
 增益功能在红米 K80 Pro 真机通过：手动输入 12.0 dB 在系统主音量 40% 下明显变响且无破音，现有滑块仍可衰减；应用重启后增益保留并在自动重连时重新应用；端点读回与设置一致；手机音量键只影响系统主音量。0–24 dB 手动输入、警告/重试与多设备独立目标的自动化覆盖通过。OPPO 增益真机、tooltip/实时主题/自然警告目视等列为后续/待观察项。
+

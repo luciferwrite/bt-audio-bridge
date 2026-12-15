@@ -616,7 +616,7 @@ $requiredPackageFiles = @(
 )
 foreach ($requiredFile in $requiredPackageFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $packageRoot $requiredFile) -PathType Leaf)) {
-        Fail "安装脚本必须从完整的发布包运行：未找到 '$requiredFile'（包根目录：$packageRoot）。请先运行 scripts\publish.ps1 生成 dist 发布包，或解压 BTAudioBridge-1.0.0-win-x64.zip 后运行其中的 Install.cmd。"
+        Fail "安装脚本必须从完整的发布包运行：未找到 '$requiredFile'（包根目录：$packageRoot）。请先运行 scripts\publish.ps1 生成 dist 发布包，或解压发布包 zip 后运行其中的 Install.cmd。"
     }
 }
 

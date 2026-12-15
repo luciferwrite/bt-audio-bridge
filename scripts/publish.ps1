@@ -7,10 +7,10 @@ param(
 # Builds the solution, publishes BTAudioBridge as a self-contained win-x64 app into
 # dist\BTAudioBridge, adds Install.cmd/Uninstall.cmd/scripts\install.ps1/scripts\uninstall.ps1 plus the
 # LICENSE, THIRD_PARTY_NOTICES.md and README.md documents to the package root and creates
-# dist\BTAudioBridge-1.0.0-win-x64.zip.
+# dist\BTAudioBridge-<version>-win-x64.zip (currently 1.1.0).
 #
 # The output layout (and the zip's top-level folder) is:
-#   BTAudioBridge-1.0.0-win-x64\
+#   BTAudioBridge-<version>-win-x64\ (currently 1.1.0)
 #     BTAudioBridge.exe, Assets\app.ico, runtime, NAudio*.dll, ...
 #     Install.cmd, Uninstall.cmd, scripts\install.ps1, scripts\uninstall.ps1
 #     LICENSE, THIRD_PARTY_NOTICES.md, README.md   (MIT notices and documentation ship with the app)

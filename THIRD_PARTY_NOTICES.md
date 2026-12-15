@@ -105,7 +105,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ## 4. 随自包含发布包分发的其他组件
 
-发布包 `dist/BTAudioBridge-1.0.0-win-x64.zip` 是 win-x64 自包含发布：目标机器无需预装 .NET。因此包内还包含下列由 .NET SDK / NuGet 带入的组件（本项目未修改它们）：
+发布包 `dist/BTAudioBridge-1.1.0-win-x64.zip` 是 win-x64 自包含发布：目标机器无需预装 .NET。因此包内还包含下列由 .NET SDK / NuGet 带入的组件（本项目未修改它们）：
 
 | 组件 | 版本 | 版权 / 许可 | 说明 |
 |---|---|---|---|

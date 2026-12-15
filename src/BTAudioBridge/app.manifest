@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="1.0.0.0" name="BTAudioBridge.app" />
+  <assemblyIdentity version="1.1.0.0" name="BTAudioBridge.app" />
 
   <!-- 普通用户权限运行：不请求管理员，不写 HKLM，不安装驱动/服务。 -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
