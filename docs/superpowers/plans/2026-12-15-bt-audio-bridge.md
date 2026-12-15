@@ -1,4 +1,4 @@
-﻿# 蓝牙声桥（BTAudioBridge）实施计划
+# 蓝牙声桥（BTAudioBridge）实施计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -614,7 +614,7 @@ git commit -m "feat: add Core Audio loopback session source and hardware probe"
 - Produces: `AppLog.Initialize(string folder, int maxBytes = 2*1024*1024)`、`AppLog.Write(string)`、`AppLog.FilePath`；`IAudioSinkService`（`DeviceFound(string id,string name)`、`DeviceLost(string id)`、`ConnectionChanged(ConnectionStateChange)`、`EnumerationCompleted()`；`Start()`、`Refresh()`、`IsConnected(string)`、`IsOpened(string)`、`QueryLinkAsync(string)`、`ConnectAsync(string)`、`Disconnect(string, out string)`、`DisconnectAll()`）；`AudioSinkService : IAudioSinkService`；`BluetoothLink.QueryAsync`。
 - Consumes: BTAudioSink 源码 `.research/BTAudioSink/BTAudioSink-main/Services/AudioSinkService.cs`、`BluetoothLink.cs`（保留 MIT 来源头）；`AudioPlaybackConnection`；`DeviceStatus`/`BluetoothLinkState`/`ConnectionStateChange`。
 
-- [ ] **Step 1: 写 AppLog 测试**
+- [x] **Step 1: 写 AppLog 测试**
 
 ```csharp
 t.Add("logging.writes-and-rotates", () =>
@@ -630,7 +630,7 @@ t.Add("logging.writes-and-rotates", () =>
 });
 ```
 
-- [ ] **Step 2: 移植并适配**
+- [x] **Step 2: 移植并适配**
 
 从 `.research/BTAudioSink/BTAudioSink-main/Services/` 复制 `AudioSinkService.cs`、`BluetoothLink.cs` 到 `src/BTAudioBridge.Core/Devices/`；文件头加“改编自 BTAudioSink（MIT，Copyright (c) 2026 HB）”说明。改动：
 - 命名空间 `BTAudioBridge.Core.Devices`；`DeviceStatus`/`BluetoothLinkState` 用本项目 Models；删除 `Loc` 依赖，日志/失败原因改成中文直字符串，统一走 `AppLog.Write`（不记录音频内容）；移除未用的 `QueryDetailsAsync`/电量/编码/输出设备逻辑。
@@ -652,12 +652,12 @@ pwsh -NoProfile -File scripts/run-probe.ps1 --open REDMI --seconds 5
 
 Expected: 枚举到 1 台红米；`connect=True`；`IsOpened=True`；5 秒后断开成功；进程正常退出；日志无崩溃。若超时/失败：记录实际错误；不要绕过，先诊断手机解锁/蓝牙设置/适配器角色。
 
-- [ ] **Step 4: 跑测试**
+- [x] **Step 4: 跑测试**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter logging`
 Expected: `logging.writes-and-rotates` PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/BTAudioBridge.Core/Devices src/BTAudioBridge.Core/Logging tools/AudioProbe tests
@@ -764,10 +764,10 @@ Expected: 编译失败。
 - 事件（DeviceFound/Lost/ConnectionChanged/EnumerationCompleted/Volume.Changed）全部经 `_ui.Post` 进入；命令方法在 UI 线程调用；`Start` 订阅并 `_audio.Start()`、`_volume.Start()`。
 - 自动资格：`_enumerationDone && !_shuttingDown && row.AutoConnect && !_manualDisconnects.Contains(id) && !row.IsConnected`。`EnumerationCompleted` 和 `DeviceFound` 在条件满足时 `EnsureAutoLoop(row)`；每设备最多一条循环，用 CTS 取消。
 - 自动循环：每轮先检查资格；`QueryLinkAsync`；NotLinked 时 `BluetoothNotConnected`，最多 `MaxWakeAttempts` 次唤醒（间隔 `WakeRetryDelays`），之后按 `NotLinkedPollInterval` 轮询，链路变 Linked 重置次数，每 `NotLinkedWakeInterval` 允许再唤醒；Linked/Unknown 时按 `LinkedRetryDelays`（取尽后重复最后一项）重试；每次 `ConnectAsync` 前设 Connecting；等待 `OpenedConfirmDelay` 后以 `IsOpened` 判定；成功设 Connected 并更新活动音量；失败设 Waiting（NotLinked 可设 BluetoothNotConnected）后按策略等待；任何时刻资格不满足立即返回。
-- 手动 `ConnectAsync`：清 hold、取消该设备自动循环、经 per-device 门串行；若已连接直接返回；设 Connecting，调 `_audio.ConnectAsync`，确认 `IsOpened`；成功设 Connected；失败设 ConnectFailed/Detail；若 auto 开则重新 EnsureAutoLoop；期间若 hold 被重新设置（全部断开），完成后断开并保持 ManualDisconnected。
+- 手动 `ConnectAsync`：清 hold、取消该设备自动循环、经 per-device 门串行；若已连接直接返回；设 Connecting，调 `_audio.ConnectAsync`，确认 `IsOpened`；成功设 Connected；收到 `Unsupported` 事件或结果为不支持时设 Unsupported（不得再被 ConnectFailed 覆盖，也不再自动重试）；失败设 ConnectFailed，Detail 优先用 `ConnectionStateChange.Detail`（超时/被拒绝/未知错误/异常原因）；若 auto 开则重新 EnsureAutoLoop；期间若 hold 被重新设置（全部断开），完成后断开并保持 ManualDisconnected。
 - `DisconnectAsync`：先加 hold、取消自动循环；经门；若连接已开，调 `_audio.Disconnect`；成功/本来未开→ManualDisconnected；失败且仍连接→DisconnectFailed + Detail；保持 hold；更新活动音量。`DisconnectAllAsync`：先对除 Unsupported 外的所有行加 hold/取消循环（Unsupported 行保持 Unsupported，不动其开关）；对已连接/连接中的行逐一走断开；对未连接行直接 ManualDisconnected；全部完成后 `CanDisconnectAll=false`。
 - `ReconnectAsync`：清 hold、取消自动循环、Reconnecting；经门做 `Disconnect`（忽略结果/不存在）→ `ConnectAsync`→确认，成功 Connected，失败 ConnectFailed；auto 开则 EnsureAutoLoop；auto 开关/音量不变。
-- `ConnectionChanged`：`Opened` 且存在 hold→忽略（由 Connect 流程/断开流程处理）；否则 Connected + 更新活动音量；`Closed` 仅在原状态为 Connected/DisconnectFailed 且无 hold 时视为意外掉线：设 Disconnected、更新活动音量、按 `UnexpectedDisconnectDelay` 延迟后 EnsureAutoLoop；其他状态不覆盖（Manual/Connecting/Reconnecting 由命令方法负责）。
+- `ConnectionChanged`：`Opened` 且存在 hold→忽略（由 Connect 流程/断开流程处理）；否则 Connected + 更新活动音量；`Status == Unsupported`→设 Unsupported、取消自动循环、更新派生属性（真机服务在 `TryCreateFromId` 返回 null 时发此事件；测试 fake 也可发）；`Closed` 仅在原状态为 Connected/DisconnectFailed 且无 hold 时视为意外掉线：设 Disconnected、更新活动音量、按 `UnexpectedDisconnectDelay` 延迟后 EnsureAutoLoop；其他状态不覆盖（Manual/Connecting/Reconnecting 由命令方法负责）。ConnectFailed 的 `Detail` 使用事件里的原因，供 UI 显示。
 - `SetAutoConnect`：保存 settings；enabled=false 取消循环（连接保持；未连接则 Disconnected；hold 不清）；enabled=true 清 hold、未连接则 EnsureAutoLoop。`SetVolume`：clamp、写 settings、更新 VM、保存；若已连接则 `_volume.SetDesiredVolume(id, percent/100f)`。活动音量集：所有 `IsConnected` 行映射 `id→VolumePercent/100f`，在连接/断开/设备移除后 `SetActiveDevices`；`Volume.Changed` 的 `Warning`→VM `IsVolumeWarning=true`，`Mapped`→false 并记录日志；`Unmapped` 不置警告。
 - 派生属性：订阅每行 PropertyChanged；`CanDisconnectAll` 为“任一 Connected/Connecting/Reconnecting，或任一 AutoConnect 且 Status 不是 ManualDisconnected 也不是 Unsupported”；`ConnectedCount` 统计 IsConnected；`ConnectedSummary` “已连接 N 台”/“未连接”；`TrayTooltip` “蓝牙声桥 · 已连接 N 台”/“蓝牙声桥 · 后台运行中”；`HasDevices`；全部变化时 RaisePropertyChanged。`ShutdownAsync`：置 `_shuttingDown`、取消所有循环、断开所有连接、等待循环退出（尽力）、清活动音量；`Dispose` 取消/释放 CTS 并退订；不负责释放 audio/volume（App 负责）。
 - 手动断开后“重启恢复自动”由新进程/新建 Coordinator 时 `_manualDisconnects` 为空自然实现；设置里的自动禁用列表保留。
