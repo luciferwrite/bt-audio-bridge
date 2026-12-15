@@ -17,6 +17,16 @@ param(
 #   4. removes the install directory;
 #   5. keeps %APPDATA%\BTAudioBridge (settings.json, app.log) unless -PurgeData is given.
 #
+# Target safety (checked before any side effect: no process stop, shortcut, registry, directory or data
+# change happens when a check fails):
+#   * The target must be absent or a directory; an existing file at the same path is rejected.
+#   * The target must not be a protected root (drive root, Windows/user profile/AppData root, ...).
+#   * If the target directory exists it must look like an install (see markers below), never a source
+#     checkout or a package folder (Install.cmd / scripts\install.ps1 / BTAudioBridge.slnx present).
+#   * -PurgeData only deletes the default %APPDATA%\BTAudioBridge, or an explicit -DataDir that is
+#     clearly app data: settings.json plus app.log/app.log.1, or a leaf named BTAudioBridge containing
+#     at least one of them.
+#
 # Install directory inference: an explicit -InstallDir wins; otherwise
 # BTAUDIO_UNINSTALL_DIR (set by the installed Uninstall.cmd, which hands off to a new window because
 # the uninstall deletes the very script that is running); otherwise the parent of the scripts folder
@@ -35,7 +45,7 @@ param(
 #   -NoShortcuts        skip shortcut cleanup
 #   -NoStartup          skip HKCU Run / StartupApproved cleanup
 #   -DataDir <path>     use another data directory for the retention/-PurgeData logic (default
-#                       %APPDATA%\BTAudioBridge)
+#                       %APPDATA%\BTAudioBridge); with -PurgeData it must look like app data
 #   -PurgeData          also delete the data directory (settings and logs); default is to keep it
 #
 # The file must stay UTF-8 with BOM: Windows PowerShell 5.1 reads BOM-less scripts as ANSI and would
@@ -136,6 +146,28 @@ function Get-DefaultDataDir {
     }
 
     return (Join-Path $appData 'BTAudioBridge')
+}
+
+# True when a directory clearly looks like BTAudioBridge's data folder. Used only as a guard for the
+# -DataDir testing switch with -PurgeData so a mistyped path cannot be deleted recursively: the
+# default %APPDATA%\BTAudioBridge path is trusted by construction (subject to the protected-root and
+# install-dir equality checks). A custom directory must contain settings.json plus app.log/app.log.1,
+# or be named BTAudioBridge and contain at least one of those files.
+function Test-AppDataDirectory {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        return $false
+    }
+
+    $hasSettings = Test-Path -LiteralPath (Join-Path $Path 'settings.json') -PathType Leaf
+    $hasLog = (Test-Path -LiteralPath (Join-Path $Path 'app.log') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Path 'app.log.1') -PathType Leaf)
+    if ($hasSettings -and $hasLog) {
+        return $true
+    }
+
+    return ((Split-Path -Leaf $Path) -ieq 'BTAudioBridge') -and ($hasSettings -or $hasLog)
 }
 
 # Refuses targets that must never be deleted as a whole (drive roots, Windows/user profile folders,
@@ -440,7 +472,14 @@ if ($null -ne $safety) {
     Fail "拒绝卸载 $resolvedInstallDir：$safety。"
 }
 
-$installExists = Test-Path -LiteralPath $resolvedInstallDir -PathType Container
+# An existing file at the target path is never a valid install directory. Reject it here, before
+# stopping the app or touching shortcuts, HKCU values, the directory or user data.
+$installPathExists = Test-Path -LiteralPath $resolvedInstallDir
+if ($installPathExists -and -not (Test-Path -LiteralPath $resolvedInstallDir -PathType Container)) {
+    Fail "卸载目标路径存在但不是文件夹：$resolvedInstallDir。它不是 BTAudioBridge 安装目录；未删除任何内容，也未改动快捷方式、开机自启或用户数据。"
+}
+
+$installExists = $installPathExists
 if ($installExists) {
     # Only delete a directory that actually looks like an install. This prevents an accidental or
     # mistyped -InstallDir (a drive folder, the repository, the .tools folder, a package folder) from
@@ -627,13 +666,14 @@ elseif ($PurgeData) {
     elseif (-not (Test-Path -LiteralPath $resolvedDataDir)) {
         Write-Step "设置和日志目录不存在（无需删除）：$resolvedDataDir"
     }
-    elseif ($explicitDataDir -and -not (
-            (Test-Path -LiteralPath (Join-Path $resolvedDataDir 'settings.json') -PathType Leaf) -or
-            (Test-Path -LiteralPath (Join-Path $resolvedDataDir 'app.log') -PathType Leaf) -or
-            (Test-Path -LiteralPath (Join-Path $resolvedDataDir 'app.log.1') -PathType Leaf))) {
-        # -DataDir is a testing switch; with -PurgeData it may only remove a directory that actually
-        # contains the app's settings/log files, so a mistyped path cannot be deleted recursively.
-        Add-Error "拒绝删除数据目录 $resolvedDataDir：-DataDir 指定的目录中没有 settings.json/app.log，看起来不是蓝牙声桥的设置与日志目录。"
+    elseif (-not (Test-Path -LiteralPath $resolvedDataDir -PathType Container)) {
+        Add-Error "数据目录路径存在但不是文件夹，拒绝删除：$resolvedDataDir。"
+    }
+    elseif ($explicitDataDir -and -not (Test-AppDataDirectory -Path $resolvedDataDir)) {
+        # -DataDir is a testing switch; with -PurgeData it may only remove a directory that clearly
+        # looks like the app's data folder (settings.json + a log file, or a leaf named BTAudioBridge
+        # with one of them), so a mistyped path cannot be deleted recursively.
+        Add-Error "拒绝删除数据目录 $resolvedDataDir：-DataDir 指定的目录必须同时包含 settings.json 与 app.log（或 app.log.1），或者目录名为 BTAudioBridge 且至少包含其中一个；它看起来不是蓝牙声桥的设置与日志目录。"
     }
     else {
         try {
@@ -653,6 +693,9 @@ elseif ($PurgeData) {
 else {
     if (Test-Path -LiteralPath $resolvedDataDir -PathType Container) {
         Write-Step "已保留设置和日志：$resolvedDataDir（如需彻底删除，请手动删除该目录，或重新运行卸载并加 -PurgeData）"
+    }
+    elseif (Test-Path -LiteralPath $resolvedDataDir) {
+        Write-Step "设置和日志路径存在但不是文件夹，未删除也未处理：$resolvedDataDir"
     }
     else {
         Write-Step "未发现设置和日志目录（无需保留）：$resolvedDataDir"

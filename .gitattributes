@@ -1,0 +1,4 @@
+# cmd.exe batch wrappers (Install.cmd / Uninstall.cmd) must be checked out with CRLF line endings;
+# LF-only checkouts can break the installed Uninstall.cmd hand-off. Keep this rule scoped to *.cmd so
+# other text files keep their existing line-ending handling.
+*.cmd text eol=crlf

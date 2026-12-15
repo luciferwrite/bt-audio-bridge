@@ -5,13 +5,15 @@ param(
 )
 
 # Builds the solution, publishes BTAudioBridge as a self-contained win-x64 app into
-# dist\BTAudioBridge, adds Install.cmd/Uninstall.cmd/scripts\install.ps1/scripts\uninstall.ps1 to the
-# package root and creates dist\BTAudioBridge-1.0.0-win-x64.zip.
+# dist\BTAudioBridge, adds Install.cmd/Uninstall.cmd/scripts\install.ps1/scripts\uninstall.ps1 plus the
+# LICENSE, THIRD_PARTY_NOTICES.md and README.md documents to the package root and creates
+# dist\BTAudioBridge-1.0.0-win-x64.zip.
 #
 # The output layout (and the zip's top-level folder) is:
 #   BTAudioBridge-1.0.0-win-x64\
 #     BTAudioBridge.exe, Assets\app.ico, runtime, NAudio*.dll, ...
 #     Install.cmd, Uninstall.cmd, scripts\install.ps1, scripts\uninstall.ps1
+#     LICENSE, THIRD_PARTY_NOTICES.md, README.md   (MIT notices and documentation ship with the app)
 # Extract the zip and run Install.cmd; Install.cmd calls scripts\install.ps1 relative to its own folder.
 #
 # The script calls scripts\build.ps1 first, so it picks up the same toolchain as the other scripts:
@@ -185,14 +187,19 @@ if (-not (Test-Path -LiteralPath $publishDir -PathType Container)) {
     Fail "Publish directory was not created: $publishDir"
 }
 
-# 3. Add the package entry points. Install.cmd/Uninstall.cmd sit at the package root and call
-#    scripts\<name>.ps1 relative to themselves; install.ps1 copies Uninstall.cmd plus
-#    scripts\uninstall.ps1 into the install directory so the installed app can uninstall itself.
+# 3. Add the package entry points and notices/docs. Install.cmd/Uninstall.cmd sit at the package root
+#    and call scripts\<name>.ps1 relative to themselves; install.ps1 copies Uninstall.cmd plus
+#    scripts\uninstall.ps1 into the install directory so the installed app can uninstall itself, and
+#    copies the notices/docs as part of the payload (MIT compliance: NAudio and the .NET runtime ship
+#    in this package, so LICENSE/THIRD_PARTY_NOTICES.md must be in the package and the install dir).
 $packageSources = @(
     @{ Source = 'Install.cmd'; Destination = 'Install.cmd' },
     @{ Source = 'Uninstall.cmd'; Destination = 'Uninstall.cmd' },
     @{ Source = 'scripts\install.ps1'; Destination = 'scripts\install.ps1' },
-    @{ Source = 'scripts\uninstall.ps1'; Destination = 'scripts\uninstall.ps1' }
+    @{ Source = 'scripts\uninstall.ps1'; Destination = 'scripts\uninstall.ps1' },
+    @{ Source = 'LICENSE'; Destination = 'LICENSE' },
+    @{ Source = 'THIRD_PARTY_NOTICES.md'; Destination = 'THIRD_PARTY_NOTICES.md' },
+    @{ Source = 'README.md'; Destination = 'README.md' }
 )
 
 foreach ($item in $packageSources) {
@@ -210,7 +217,8 @@ foreach ($item in $packageSources) {
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
 }
 
-# 4. Validate the publish output before zipping: exe, icon, NAudio, self-contained runtime and scripts.
+# 4. Validate the publish output before zipping: exe, icon, NAudio, self-contained runtime, scripts and
+#    the MIT notices/documentation.
 function Assert-PublishFile {
     param([string]$RelativePath, [string]$Description)
     $path = Join-Path $publishDir $RelativePath
@@ -240,10 +248,24 @@ foreach ($scriptFile in @('Install.cmd', 'Uninstall.cmd', 'scripts\install.ps1',
     Assert-PublishFile -RelativePath $scriptFile -Description 'package installer/uninstaller'
 }
 
+foreach ($docFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
+    Assert-PublishFile -RelativePath $docFile -Description 'package license/notices/documentation'
+}
+
 $sourceIconHash = (Get-FileHash -LiteralPath $iconSource -Algorithm SHA256).Hash
 $publishedIconHash = (Get-FileHash -LiteralPath (Join-Path $publishDir 'Assets\app.ico') -Algorithm SHA256).Hash
 if ($sourceIconHash -ne $publishedIconHash) {
     Fail "Published Assets\app.ico does not match src\BTAudioBridge\Assets\app.ico."
+}
+
+# The notices/docs must be the exact repository copies (compliance: the package ships NAudio and the
+# .NET runtime under MIT, so the published LICENSE/THIRD_PARTY_NOTICES.md must not drift).
+foreach ($docFile in @('LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
+    $repositoryHash = (Get-FileHash -LiteralPath (Join-Path $repoRoot $docFile) -Algorithm SHA256).Hash
+    $publishedHash = (Get-FileHash -LiteralPath (Join-Path $publishDir $docFile) -Algorithm SHA256).Hash
+    if ($repositoryHash -ne $publishedHash) {
+        Fail "Published $docFile does not match the repository copy."
+    }
 }
 
 $runtimeConfigPath = Join-Path $publishDir 'BTAudioBridge.runtimeconfig.json'
@@ -338,7 +360,10 @@ try {
             "$zipRootName/Install.cmd",
             "$zipRootName/Uninstall.cmd",
             "$zipRootName/scripts/install.ps1",
-            "$zipRootName/scripts/uninstall.ps1")) {
+            "$zipRootName/scripts/uninstall.ps1",
+            "$zipRootName/LICENSE",
+            "$zipRootName/THIRD_PARTY_NOTICES.md",
+            "$zipRootName/README.md")) {
         Assert-ZipEntry -EntryNames $entryNames -EntryName $requiredEntry -Description 'required package file'
     }
 

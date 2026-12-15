@@ -21,8 +21,8 @@
 | 解决方案构建 | ✅ 已验证 | Release 构建 0 警告 / 0 错误（.NET SDK 10.0.405，Windows PowerShell 5.1） |
 | 自动化单元测试 | ✅ 已验证 | `scripts\test.ps1`：**58 通过 / 0 失败**（设置、会话标识解析、设备匹配、逐设备音量、自动连接协调、启动注册、日志等；不依赖手机） |
 | 生命周期 smoke | ⚠️ 沙箱部分验证 | 低完整性沙箱中 **23 通过 / 0 失败 / 2 跳过**：`--minimized`、单实例、显示/隐藏窗口、`--exit`（含 10 秒超时返回 2）、正常启动、进程退出均通过；跳过的 2 项是无法写 `%APPDATA%` 与 HKCU 的 `app.log`/`settings.json` 与开机自启检查。正常完整性终端下应重跑以覆盖这两项 |
-| 发布包 | ✅ 已验证 | `scripts\publish.ps1` 生成自包含 win-x64 包：281 个文件、约 181 MB；zip 约 72 MB；exe 可启动并显示设置窗口 |
-| 安装/卸载脚本 | ⚠️ 沙箱部分验证 | 用 `-InstallDir` 安装到工作区内测试目录，配合 `-NoShortcuts -NoStartup` 验证了：复制、启动、重复安装（先 `--exit` 停旧实例）、进程退出、卸载删除安装目录、保留/`-PurgeData` 删除数据目录、安全拒绝（源码目录/非安装目录）、`Install.cmd`/`Uninstall.cmd` 包装。**默认安装**（`%LOCALAPPDATA%`、开始菜单/桌面快捷方式、HKCU Run）与默认卸载未在沙箱验证 |
+| 发布包 | ✅ 已验证 | `scripts\publish.ps1` 生成自包含 win-x64 包：284 个文件、约 181 MB；zip 约 72 MB，包含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README.md`；exe 可启动并显示设置窗口 |
+| 安装/卸载脚本 | ⚠️ 沙箱部分验证 | 用 `-InstallDir` 安装到工作区内测试目录，配合 `-NoShortcuts -NoStartup` 验证了：复制（含随包文档）、启动、重复安装（先 `--exit` 停旧实例）、进程退出、卸载删除安装目录、保留/`-PurgeData` 删除数据目录、安全拒绝（外来非空目录/文件/源码目录/发布包/包根自身/非安装目录/非应用数据目录）、`Install.cmd`/`Uninstall.cmd` 包装。**默认安装**（`%LOCALAPPDATA%`、开始菜单/桌面快捷方式、HKCU Run）与默认卸载未在沙箱验证 |
 | UI 截图 | ✅ 已提交 | `docs/superpowers/verification/task10-*.png`（浅色、手动断开、音量 tooltip、未连接为真实运行截图；深色/空状态为临时构建的模拟截图，见“截图”） |
 | 真机 A2DP 连接/播放/音量听感 | ❌ 尚未验证 | 需真实手机（红米 K80 Pro）播放并人工确认可听、滑块听感变化；Task 12 |
 | 手动断开 30 秒不被自动连回、自动连接开关、全部断开 | ❌ 尚未真机验证 | 逻辑由单元测试覆盖；真机验收在 Task 12 |
@@ -59,7 +59,7 @@
 
 ## 安装
 
-发布包：`dist/BTAudioBridge-1.0.0-win-x64.zip`（约 72 MB；解压后约 181 MB）。zip 内顶层目录为 `BTAudioBridge-1.0.0-win-x64\`。
+发布包：`dist/BTAudioBridge-1.0.0-win-x64.zip`（约 72 MB；解压后约 181 MB）。zip 内顶层目录为 `BTAudioBridge-1.0.0-win-x64\`；包内含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README.md`。
 
 1. 把 zip 解压到任意位置（例如下载目录），进入 `BTAudioBridge-1.0.0-win-x64` 文件夹。
 2. 双击 **`Install.cmd`**。
@@ -67,7 +67,8 @@
    - `Install.cmd` 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass` 调用 `scripts\install.ps1`；不修改系统执行策略。
 3. 安装脚本会依次：
    - 若已有 `BTAudioBridge` 在运行，先发送 `--exit` 并**等待进程真正退出**（不会强杀进程）；
-   - 把发布包内容复制到 `%LOCALAPPDATA%\Programs\BTAudioBridge`（`Install.cmd`、`scripts\install.ps1` 这两个安装器专用文件不会复制进安装目录；`Uninstall.cmd` 与 `scripts\uninstall.ps1` 会复制，供安装后自行卸载）；
+   - 检查安装目录：只接受**不存在**、**空目录**，或**旧的 BTAudioBridge 安装目录**（同时含 `BTAudioBridge.exe` 与 `Uninstall.cmd`，且不含 `Install.cmd`/`scripts\install.ps1`）。如果目录已存在且不是空目录/旧安装目录（例如含无关文件的目录）、路径是一个文件、是源码仓库/发布包，或安装源与安装目录相同（把解压目录本身当安装目录），脚本会在做任何改动前拒绝并说明原因；**不会接管含无关文件的目录**（否则以后卸载会误删它们）。发布包必须放在安装目录之外；
+   - 把发布包内容复制到 `%LOCALAPPDATA%\Programs\BTAudioBridge`（`Install.cmd`、`scripts\install.ps1` 这两个安装器专用文件不会复制进安装目录；`Uninstall.cmd`、`scripts\uninstall.ps1` 供安装后自行卸载，随包文档 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README.md` 也会复制）；
    - 在保存的设置允许、且系统“启动应用”没有禁用该启动项时，预写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BTAudioBridge` 为 `"<安装目录>\BTAudioBridge.exe" --minimized`（已有设置关闭自启或系统已禁用时不覆盖，交由应用启动时同步）；
    - 创建开始菜单快捷方式 `蓝牙声桥.lnk` 和桌面快捷方式 `蓝牙声桥.lnk`；
    - 启动安装后的 `BTAudioBridge.exe`（**不带** `--minimized`，所以首次会显示设置窗口）。
@@ -79,6 +80,7 @@
 | 内容 | 位置 |
 |---|---|
 | 程序与运行时 | `%LOCALAPPDATA%\Programs\BTAudioBridge\` |
+| 随包文档 | `<安装目录>\LICENSE`、`<安装目录>\THIRD_PARTY_NOTICES.md`、`<安装目录>\README.md`（与发布包一致；MIT 许可与第三方声明） |
 | 开始菜单快捷方式 | `%APPDATA%\Microsoft\Windows\Start Menu\Programs\蓝牙声桥.lnk` |
 | 桌面快捷方式 |  `%USERPROFILE%\Desktop\蓝牙声桥.lnk`（桌面被 OneDrive 等重定向时实际在系统桌面目录） |
 | 开机自启 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`，值名 `BTAudioBridge`，数据 `"<安装目录>\BTAudioBridge.exe" --minimized` |
@@ -90,16 +92,16 @@
 **卸载**
 
 - 安装目录内：运行 `%LOCALAPPDATA%\Programs\BTAudioBridge\Uninstall.cmd`。
-  - 因为卸载会删除这个 `Uninstall.cmd` 自身，它会在**新窗口**中执行卸载并返回；新窗口结束前按 Enter 关闭。原窗口会提示 `Uninstall continues in a new window...`。
-- 发布包内：运行解压目录的 `Uninstall.cmd`（卸载默认安装目录，在当前窗口执行并返回退出码）。
+  - 因为卸载会删除这个 `Uninstall.cmd` 自身，它会在**新窗口**中执行卸载，原窗口**立即返回 0**（仅表示已启动新窗口，不代表卸载成功/失败）；它**不能**用退出码报告结果（失败会显示在新窗口）。新窗口结束前按 Enter 关闭。原窗口会提示 `Uninstall continues in a new window...`。
+- 发布包内：运行解压目录的 `Uninstall.cmd`（卸载默认安装目录，在当前窗口同步执行，返回 `scripts\uninstall.ps1` 的退出码：0 = 成功，非 0 = 有步骤失败）。
 - 或直接调用脚本（自动化/排错推荐）：
   ```powershell
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\BTAudioBridge\scripts\uninstall.ps1"
   ```
 - 卸载会：用 `--exit` 停掉运行中的实例并等待进程消失 → 删除开始菜单/桌面快捷方式 → 删除 HKCU `Run` 与 `StartupApproved\Run` 中的 `BTAudioBridge` 值 → 删除安装目录 → **保留** `%APPDATA%\BTAudioBridge` 的设置和日志，并提示保留位置。
 - 如需连设置和日志一起删除：加 `-PurgeData`（例如 `Uninstall.cmd -PurgeData`，或直接 `scripts\uninstall.ps1 -PurgeData`）。也可手动删除 `%APPDATA%\BTAudioBridge`。
-- 卸载脚本有安全保护：只删除看起来是安装目录的目录（含 `BTAudioBridge.exe` / `Uninstall.cmd` 等，且不是含 `Install.cmd`/`scripts\install.ps1` 的发布包或源码仓库）；拒绝驱动器根目录、Windows/用户目录等；使用 `-DataDir` 测试开关并加 `-PurgeData` 时，只删除包含 `settings.json`/`app.log` 的目录。
-- 卸载失败（例如进程无法退出、目录被占用、注册表被策略拒绝）会明确报错并非零退出；不会静默留下问题。
+- 卸载脚本有安全保护：只删除看起来是安装目录的目录（含 `BTAudioBridge.exe`/`Uninstall.cmd` 等，且不是含 `Install.cmd`/`scripts\install.ps1` 的发布包或源码仓库）；目标路径存在但不是文件夹时直接拒绝（不改快捷方式/注册表/数据）；拒绝驱动器根目录、Windows/用户目录等；`-PurgeData` 只删除默认 `%APPDATA%\BTAudioBridge`，或显式 `-DataDir` 中**同时**含 `settings.json` 与 `app.log`（或 `app.log.1`）的目录（或目录名为 `BTAudioBridge` 且至少含其中一个）。
+- 直接调用 `scripts\uninstall.ps1` 时，卸载失败（进程无法退出、目录被占用、注册表被策略拒绝、目录不安全等）会明确报错并**以非零退出**；安装目录里的 `Uninstall.cmd` 在成功启动新窗口后返回 0（结果看新窗口），发布包里的 `Uninstall.cmd` 同步执行并返回脚本退出码。
 
 **命令行选项**
 
@@ -234,7 +236,7 @@
 8. **仅 A2DP 媒体音频**：不含麦克风/免提/通话（HFP）、电量、编码显示、输出设备管理、均衡器；不做通用混音器；不调节其他应用/系统音量；不做多语言/主题自定义；不做账号/云同步/遥测/网络访问。
 9. **平台限制**：Windows 10 2004+ / Windows 11 x64；需要支持 A2DP Sink 的蓝牙适配器；不支持仅 A2DP Source 的适配器。Unsupported 设备会显示“此设备不支持音频接收”。Windows 10 2004 以下不支持。
 10. **低完整性/受控环境**：沙箱或安全策略禁止写 `%APPDATA%`、HKCU 或快捷方式时，应用仍能运行并按实际状态显示（开机自启显示关、设置/日志无法持久化）；此时无法验证开机自启、设置/日志持久化与快捷方式。请在普通桌面会话（正常完整性）使用/验证。
-11. **`Uninstall.cmd` 的行为**：安装目录里的 `Uninstall.cmd` 会在新窗口执行卸载并立即返回；新窗口默认等待 Enter 再关闭。自动化/脚本请直接调用 `scripts\uninstall.ps1`（同步执行并返回退出码）。`BTAUDIO_NO_PAUSE=1` 可跳过交互等待。
+11. **`Uninstall.cmd` 的退出码与窗口**：安装目录里的 `Uninstall.cmd` 会在**新窗口**执行卸载并**立即返回 0**（仅表示已启动新窗口）；它**无法**用退出码报告成功/失败（失败显示在新窗口，新窗口默认等待 Enter 关闭）。发布包里的 `Uninstall.cmd` 在当前窗口同步执行并返回脚本退出码。自动化/脚本请直接调用 `scripts\uninstall.ps1`（同步执行并返回真实退出码：0 成功、非 0 失败）。`BTAUDIO_NO_PAUSE=1` 可跳过交互等待。`Uninstall.cmd` 新窗口的暂停/Enter 交互未在沙箱人工目视验证（Task 12）。
 12. **安装脚本与自动化输出捕获**：安装脚本会以普通子进程启动托盘应用；在 Windows PowerShell 5.1 下，应用会继承安装脚本的句柄。直接运行通常没问题；但若用管道捕获安装脚本输出并让应用保持运行，管道可能直到应用退出才结束。脚本化安装可加 `-NoLaunch` 后再单独启动应用，或安装后用 `--exit` 停止应用。
 13. **未验证清单**：真实红米单设备连接/播放/听感/断开/自动开关/全部断开/重启、双设备、手机音量键、已连接但无声、默认输出切换、正常完整性安装/卸载、托盘视觉与登录自启——均需 Task 12 用户配合验证；详见“当前验证状态”。
 
@@ -276,7 +278,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1
 # 构建 + 生命周期 smoke（需要交互式桌面；低完整性沙箱会跳过 2 项写入检查）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1
 
-# 构建 + 自包含 win-x64 发布 + 复制安装/卸载脚本 + 校验 + 生成 zip
+# 构建 + 自包含 win-x64 发布 + 复制安装/卸载脚本与随包文档 + 校验 + 生成 zip
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1
 ```
 
@@ -288,11 +290,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\publish.ps1
 
 ### 发布校验（`publish.ps1` 自动执行）
 
-- 检查 `BTAudioBridge.exe`、`BTAudioBridge.dll`、`BTAudioBridge.Core.dll`、`BTAudioBridge.runtimeconfig.json`、`BTAudioBridge.deps.json`、`Assets\app.ico`、`NAudio.Wasapi.dll`、`NAudio.Core.dll`、`coreclr.dll`、`hostfxr.dll`、`hostpolicy.dll`、`System.Private.CoreLib.dll`，以及 `Install.cmd`/`Uninstall.cmd`/`scripts\install.ps1`/`scripts\uninstall.ps1`；
-- 校验 `Assets\app.ico` 与源码图标 SHA-256 一致、runtimeconfig 含 `includedFrameworks`（自包含）、deps 含 NAudio；
-- 创建 zip（顶层目录 `BTAudioBridge-1.0.0-win-x64/`），再次打开 zip 校验关键条目、条目数与发布文件数一致，并把完整条目清单写到 `dist\BTAudioBridge-1.0.0-win-x64.zip.contents.txt`。
+- 检查 `BTAudioBridge.exe`、`BTAudioBridge.dll`、`BTAudioBridge.Core.dll`、`BTAudioBridge.runtimeconfig.json`、`BTAudioBridge.deps.json`、`Assets\app.ico`、`NAudio.Wasapi.dll`、`NAudio.Core.dll`、`coreclr.dll`、`hostfxr.dll`、`hostpolicy.dll`、`System.Private.CoreLib.dll`，`Install.cmd`/`Uninstall.cmd`/`scripts\install.ps1`/`scripts\uninstall.ps1`，以及随包文档 `LICENSE`/`THIRD_PARTY_NOTICES.md`/`README.md`；
+- 校验 `Assets\app.ico` 与源码图标 SHA-256 一致、随包文档与仓库同名文件 SHA-256 一致（MIT 合规：NAudio 与 .NET 运行时随包分发，`LICENSE`/`THIRD_PARTY_NOTICES.md` 必须随包且不漂移）、runtimeconfig 含 `includedFrameworks`（自包含）、deps 含 NAudio；
+- 创建 zip（顶层目录 `BTAudioBridge-1.0.0-win-x64/`），再次打开 zip 校验关键条目（含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README.md`）、条目数与发布文件数一致，并把完整条目清单写到 `dist\BTAudioBridge-1.0.0-win-x64.zip.contents.txt`。
 
-本次构建结果：发布目录 281 个文件 / 约 181.3 MB；zip 281 个条目 / 约 71.7 MB（压缩后）；目录结构为根文件 + `Assets/`（`app.ico`）+ `scripts/`（`install.ps1`、`uninstall.ps1`）+ `zh-Hans/`（中文卫星资源 17 个文件）。解压后运行 `Install.cmd`。
+本次构建结果：发布目录 **284 个文件 / 约 181.3 MB**；zip **284 个条目 / 约 71.7 MB**（压缩后）；目录结构为 264 个根文件（含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README.md`、`Install.cmd`、`Uninstall.cmd` 等）+ `Assets/`（`app.ico`）+ `scripts/`（`install.ps1`、`uninstall.ps1`）+ `zh-Hans/`（中文卫星资源 17 个文件）。解压后运行 `Install.cmd`；安装后随包文档会随程序复制到安装目录。
 
 ### 项目结构
 
@@ -303,6 +305,7 @@ tests/BTAudioBridge.Tests/    # 自研测试运行器与 58 个测试
 tools/AudioProbe/             # 开发用只读/探测工具（--list / --open / --set-volume；不随发布包）
 scripts/                      # build/test/smoke/publish/install/uninstall 脚本（Windows PowerShell 5.1）
 Install.cmd / Uninstall.cmd   # 发布包入口（复制到发布包根）
+.gitattributes                # *.cmd 强制以 CRLF 检出（cmd.exe 换行要求）
 docs/superpowers/             # 设计文档、实施计划、验证截图/报告目录
 dist/                         # 发布输出（.gitignore，不提交）
 ```
@@ -320,18 +323,18 @@ dist/                         # 发布输出（.gitignore，不提交）
 
 | 脚本 | 开关 | 作用 |
 |---|---|---|
-| `install.ps1` | `-InstallDir <目录>` | 安装到指定目录，代替 `%LOCALAPPDATA%\Programs\BTAudioBridge`（会做安全校验，拒绝驱动器根/系统目录/源码仓库/发布包） |
+| `install.ps1` | `-InstallDir <目录>` | 安装到指定目录，代替 `%LOCALAPPDATA%\Programs\BTAudioBridge`（只接受不存在、空目录或旧安装目录；拒绝含无关文件的目录、文件、驱动器根/系统目录、源码仓库、发布包、发布包根自身） |
 | `install.ps1` | `-NoShortcuts` | 不创建开始菜单/桌面快捷方式 |
 | `install.ps1` | `-NoStartup` | 安装脚本不预写 HKCU Run（应用启动后仍会按自身设置与系统实际状态同步自启项） |
 | `install.ps1` | `-NoLaunch` | 只复制/建快捷方式/写自启项，不启动应用 |
-| `uninstall.ps1` | `-InstallDir <目录>` | 卸载指定目录（默认：由 `Uninstall.cmd` 传入、或从安装目录脚本位置推断、或 `%LOCALAPPDATA%\Programs\BTAudioBridge`） |
+| `uninstall.ps1` | `-InstallDir <目录>` | 卸载指定目录（默认：由 `Uninstall.cmd` 传入、或从安装目录脚本位置推断、或 `%LOCALAPPDATA%\Programs\BTAudioBridge`）；目标为文件、受保护目录、发布包/源码或非安装目录时拒绝且不做任何改动 |
 | `uninstall.ps1` | `-NoShortcuts` / `-NoStartup` | 跳过快捷方式 / HKCU 自启项清理 |
-| `uninstall.ps1` | `-DataDir <目录>` | 用另一个数据目录验证“保留 / `-PurgeData`”逻辑（默认 `%APPDATA%\BTAudioBridge`；仅测试用） |
-| `uninstall.ps1` | `-PurgeData` | 同时删除数据目录（设置与日志）；默认保留 |
+| `uninstall.ps1` | `-DataDir <目录>` | 用另一个数据目录验证“保留 / `-PurgeData`”逻辑（默认 `%APPDATA%\BTAudioBridge`；仅测试用）；与 `-PurgeData` 同用时要求目录同时含 `settings.json` 与 `app.log`/`app.log.1`，或目录名为 `BTAudioBridge` 且至少含其中一个 |
+| `uninstall.ps1` | `-PurgeData` | 同时删除数据目录（设置与日志）；默认保留。只删除默认数据目录，或满足上述“明确是应用数据”条件的 `-DataDir`；受保护目录/与安装目录相同/非文件夹路径拒绝 |
 | 两者（环境变量） | `BTAUDIO_NO_PAUSE=1` | 跳过 `Uninstall.cmd` 的暂停、安装失败暂停，以及 `Uninstall.cmd` 新窗口中卸载脚本的“按 Enter 关闭”等待 |
 | `Uninstall.cmd`（内部） | `BTAUDIO_UNINSTALL_DIR` | 安装目录版 `Uninstall.cmd` 传给 `uninstall.ps1` 的目标目录（可被显式 `-InstallDir` 覆盖）；`-File` 直接调用脚本时不需要 |
 
-- 安装目录内的 `Uninstall.cmd` 会切换到 `%TEMP%` 并在新窗口运行卸载（因为卸载会删除它自身），外层立即返回 0；自动化请直接调用 `scripts\uninstall.ps1`（同步、返回实际退出码），例如：
+- 安装目录内的 `Uninstall.cmd` 会切换到 `%TEMP%` 并在**新窗口**运行卸载（因为卸载会删除它自身），外层**立即返回 0 且不代表卸载结果**；发布包内的 `Uninstall.cmd` 同步执行并返回脚本退出码。自动化请直接调用 `scripts\uninstall.ps1`（同步、返回实际退出码；失败非零），例如：
   ```powershell
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "E:\path\to\BTAudioBridge\scripts\uninstall.ps1" -InstallDir "E:\path\to\install" -NoShortcuts -NoStartup
   ```
@@ -339,7 +342,7 @@ dist/                         # 发布输出（.gitignore，不提交）
 
 ## 许可与致谢
 
-- 本项目以 **MIT** 许可发布，见 [LICENSE](LICENSE)。
+- 本项目以 **MIT** 许可发布，见 [LICENSE](LICENSE)。发布包与安装目录内均含 `LICENSE`、`THIRD_PARTY_NOTICES.md` 与 `README.md`（`publish.ps1` 复制并校验，`install.ps1` 随程序复制）。
 - 第三方组件、版权与许可全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
   - [BTAudioSink](https://github.com/lonelifox/BTAudioSink)（MIT，Copyright (c) 2026 HB）：A2DP 连接管理（`AudioSinkService`）与蓝牙链路查询（`BluetoothLink`）改编来源；开机自启/托盘/设置的组织方式参考。
   - [AudioPlaybackConnector2](https://github.com/N0ahTM/AudioPlaybackConnector2)（MIT，Copyright (c) 2026 Noah Meyer）：逐设备回环会话映射思路参考；本项目用 C# + NAudio 重新实现，不复制其 C++ 代码。

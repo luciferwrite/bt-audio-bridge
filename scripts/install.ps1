@@ -15,10 +15,15 @@ param(
 #   * Any running BTAudioBridge instance in this session is asked to exit via `--exit` and waited for
 #     (the helper's exit code is not enough: the app releases its single-instance mutex just before
 #     shutting down). Copying starts only after every process is gone; no process is force-killed.
-#   * The package payload is copied over the install directory, except the installer-only files
-#     Install.cmd and scripts\install.ps1. Uninstall.cmd and scripts\uninstall.ps1 are copied so the
-#     installed app can uninstall itself. User settings/logs in %APPDATA%\BTAudioBridge are never
-#     touched here.
+#   * Target guard: the install directory must be absent, empty, or a previous BTAudioBridge install
+#     (BTAudioBridge.exe + Uninstall.cmd, and no installer files). A foreign non-empty directory, a
+#     file, a source checkout, a package folder, or the package root itself is rejected before any
+#     change: uninstall.ps1 removes the install directory recursively, so the installer must never
+#     adopt an unrelated directory that a later uninstall would delete.
+#   * The package payload is copied into the install directory except the installer-only files
+#     Install.cmd and scripts\install.ps1. Uninstall.cmd/scripts\uninstall.ps1 (self-uninstall) and
+#     LICENSE/THIRD_PARTY_NOTICES.md/README.md (notices/documentation) are copied too. User
+#     settings/logs in %APPDATA%\BTAudioBridge are never touched here.
 #   * The app owns startup registration and reconciles HKCU\...\Run\BTAudioBridge on every launch. The
 #     installer pre-writes `"<install exe>" --minimized` only when the saved settings ask for startup
 #     (or no settings exist yet) and Startup Apps has not disabled the entry; it never overrides an
@@ -29,6 +34,8 @@ param(
 #
 # Testing switches (not needed for normal use; see README "脚本测试开关"):
 #   -InstallDir <path>  install to another directory instead of %LOCALAPPDATA%\Programs\BTAudioBridge
+#                       (must be absent, empty, or a previous BTAudioBridge install; never the
+#                       package root itself or a foreign non-empty directory)
 #   -NoShortcuts        do not create the Start Menu / Desktop shortcuts
 #   -NoStartup          do not pre-write HKCU Run (the launched app still reconciles startup itself)
 #   -NoLaunch           do not start the installed app (copy/shortcuts/startup entry only)
@@ -594,7 +601,10 @@ $requiredPackageFiles = @(
     'Assets\app.ico',
     'NAudio.Wasapi.dll',
     'Uninstall.cmd',
-    'scripts\uninstall.ps1'
+    'scripts\uninstall.ps1',
+    'LICENSE',
+    'THIRD_PARTY_NOTICES.md',
+    'README.md'
 )
 foreach ($requiredFile in $requiredPackageFiles) {
     if (-not (Test-Path -LiteralPath (Join-Path $packageRoot $requiredFile) -PathType Leaf)) {
@@ -628,19 +638,49 @@ if ($null -ne $safety) {
 }
 
 $sameDirectory = ($targetDir -ieq $sourceRoot)
-if (-not $sameDirectory) {
-    if ($targetDir.StartsWith($sourceRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-        Fail "安装目录不能位于发布包内部：$targetDir（发布包根目录：$sourceRoot）。"
+if ($sameDirectory) {
+    Fail "安装源与安装目录相同：$targetDir。请先把发布包移动到安装目录之外，再运行 Install.cmd / scripts\install.ps1；安装脚本不会把发布包自身当作安装目录（否则后续卸载会删除发布包）。"
+}
+
+if ($targetDir.StartsWith($sourceRoot + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    Fail "安装目录不能位于发布包内部：$targetDir（发布包根目录：$sourceRoot）。"
+}
+
+if ($sourceRoot.StartsWith($targetDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
+    Fail "安装目录不能是发布包的上级目录：$targetDir（发布包根目录：$sourceRoot）。"
+}
+
+$hasPackageMarkers = (Test-Path -LiteralPath (Join-Path $targetDir 'Install.cmd') -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $targetDir 'scripts\install.ps1') -PathType Leaf)
+if ($hasPackageMarkers) {
+    Fail "目标目录看起来是发布包（含 Install.cmd 或 scripts\install.ps1），不是安装目录：$targetDir。请把发布包移动到安装目录之外再运行 Install.cmd，或换一个空目录。"
+}
+
+if (Test-Path -LiteralPath (Join-Path $targetDir 'BTAudioBridge.slnx') -PathType Leaf) {
+    Fail "目标目录看起来是源码仓库，不是安装目录：$targetDir。请换一个目录（默认：$defaultInstallDir）。"
+}
+
+if ((Test-Path -LiteralPath $targetDir) -and -not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+    Fail "安装目录路径已存在但不是文件夹：$targetDir。拒绝覆盖；请换一个不存在的目录或空目录。"
+}
+
+if (Test-Path -LiteralPath $targetDir -PathType Container) {
+    # An existing directory is acceptable only when it is empty or a previous install
+    # (BTAudioBridge.exe + Uninstall.cmd). Anything else is a foreign directory: adopting it would make
+    # a later uninstall delete unrelated files.
+    $hasInstallMarkers = $true
+    foreach ($marker in @('BTAudioBridge.exe', 'Uninstall.cmd')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $targetDir $marker) -PathType Leaf)) {
+            $hasInstallMarkers = $false
+            break
+        }
     }
 
-    if ($sourceRoot.StartsWith($targetDir + '\', [System.StringComparison]::OrdinalIgnoreCase)) {
-        Fail "安装目录不能是发布包的上级目录：$targetDir（发布包根目录：$sourceRoot）。"
-    }
-
-    if ((Test-Path -LiteralPath (Join-Path $targetDir 'BTAudioBridge.slnx') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $targetDir 'Install.cmd') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $targetDir 'scripts\install.ps1') -PathType Leaf)) {
-        Fail "目标目录看起来是源码仓库或另一个发布包，不是安装目录：$targetDir。请换一个目录（默认：$defaultInstallDir）。"
+    if (-not $hasInstallMarkers) {
+        $existingItems = @(Get-ChildItem -LiteralPath $targetDir -Force)
+        if ($existingItems.Count -gt 0) {
+            Fail "目标目录已存在且非空，但不是已有的 BTAudioBridge 安装目录：$targetDir。为避免以后卸载时误删无关文件，安装脚本只接受不存在、空目录，或同时含 BTAudioBridge.exe 与 Uninstall.cmd 的旧安装目录；请换一个空目录，或手动清理该目录后重试。"
+        }
     }
 }
 
@@ -660,28 +700,24 @@ if (-not (Stop-RunningApp -InstalledExe (Join-Path $targetDir 'BTAudioBridge.exe
 
 # 2. Copy the package over the install directory. Installer-only files are excluded so the installed
 #    folder is recognisable as an install (it has Uninstall.cmd + scripts\uninstall.ps1, not
-#    Install.cmd / scripts\install.ps1), which uninstall.ps1 also uses to infer its target.
-if ($sameDirectory) {
-    Write-Step '安装源与安装目录相同，跳过复制。'
-}
-else {
-    Write-Step "正在复制文件到 $targetDir ..."
-    try {
-        if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
-            New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
-        }
-
-        Copy-PackageTree -SourceDir $sourceRoot -DestinationDir $targetDir -SourceRoot $sourceRoot -Excluded @('Install.cmd', 'scripts\install.ps1')
-    }
-    catch {
-        Fail "复制文件失败：$($_.Exception.Message)。请确认当前用户可以写入 $targetDir（低完整性/受控环境可能拒绝写入 %LOCALAPPDATA%），且没有其他程序占用其中的文件，然后重新运行安装。"
+#    Install.cmd / scripts\install.ps1), which uninstall.ps1 also uses to infer its target. The
+#    notices/docs (LICENSE, THIRD_PARTY_NOTICES.md, README.md) are copied as part of the payload.
+Write-Step "正在复制文件到 $targetDir ..."
+try {
+    if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
     }
 
-    Write-Step '文件复制完成。'
+    Copy-PackageTree -SourceDir $sourceRoot -DestinationDir $targetDir -SourceRoot $sourceRoot -Excluded @('Install.cmd', 'scripts\install.ps1')
 }
+catch {
+    Fail "复制文件失败：$($_.Exception.Message)。请确认当前用户可以写入 $targetDir（低完整性/受控环境可能拒绝写入 %LOCALAPPDATA%），且没有其他程序占用其中的文件，然后重新运行安装。"
+}
+
+Write-Step '文件复制完成。'
 
 $targetExe = Join-Path $targetDir 'BTAudioBridge.exe'
-foreach ($installedFile in @('BTAudioBridge.exe', 'BTAudioBridge.dll', 'Assets\app.ico', 'NAudio.Wasapi.dll', 'Uninstall.cmd', 'scripts\uninstall.ps1')) {
+foreach ($installedFile in @('BTAudioBridge.exe', 'BTAudioBridge.dll', 'Assets\app.ico', 'NAudio.Wasapi.dll', 'Uninstall.cmd', 'scripts\uninstall.ps1', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md')) {
     if (-not (Test-Path -LiteralPath (Join-Path $targetDir $installedFile) -PathType Leaf)) {
         Fail "安装后缺少文件 '$installedFile'（安装目录：$targetDir）。安装未完成，请重新运行安装。"
     }
