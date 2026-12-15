@@ -1,4 +1,9 @@
+using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using BTAudioBridge.Core.Settings;
 
 namespace BTAudioBridge.Tests;
@@ -73,6 +78,105 @@ public static class SettingsTests
             var reloaded = new JsonSettingsStore(dir.Path).Current;
             Assert.NotNull(reloaded.AutoConnectDisabledIds);
             Assert.NotNull(reloaded.Volumes);
+        });
+
+        t.Add("settings.save-failure-is-swallowed-and-logged", () =>
+        {
+            using var dir = new TestTempDir();
+            var logs = new List<string>();
+            var store = new JsonSettingsStore(dir.Path, logs.Add);
+            store.Current.SetVolume("redmi", 0.25f);
+            store.Save();
+            var priorContent = File.ReadAllText(store.FilePath);
+
+            store.Current.SetVolume("redmi", 0.75f);
+            {
+                using var lockHandle = new FileStream(
+                    store.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                store.Save(); // The locked target makes the atomic move fail; Save must not throw.
+            }
+
+            Assert.Equal(1, logs.Count);
+            Assert.Contains("Settings save failed", logs[0]);
+            Assert.Contains(store.FilePath, logs[0]);
+            Assert.False(File.Exists(store.FilePath + ".tmp"));
+            Assert.Equal(priorContent, File.ReadAllText(store.FilePath));
+            Assert.Near(0.75f, store.Current.GetVolume("redmi"), 0.0001f);
+        });
+
+        t.Add("settings.load-failure-is-logged", () =>
+        {
+            using var dir = new TestTempDir();
+            var missingLogs = new List<string>();
+            var missing = new JsonSettingsStore(dir.Path, missingLogs.Add);
+            Assert.True(missing.Current.StartWithWindows);
+            Assert.Equal(0, missingLogs.Count); // A missing file is normal, not a failure.
+
+            File.WriteAllText(missing.FilePath, "{ not json");
+            var corruptLogs = new List<string>();
+            var reloaded = new JsonSettingsStore(dir.Path, corruptLogs.Add);
+            Assert.True(reloaded.Current.StartWithWindows);
+            Assert.Equal(1, corruptLogs.Count);
+            Assert.Contains("Settings load failed", corruptLogs[0]);
+            Assert.Contains(reloaded.FilePath, corruptLogs[0]);
+
+            File.WriteAllText(missing.FilePath, "null");
+            var nullLogs = new List<string>();
+            var fromNull = new JsonSettingsStore(dir.Path, nullLogs.Add);
+            Assert.True(fromNull.Current.StartWithWindows);
+            Assert.Equal(1, nullLogs.Count);
+            Assert.Contains("Settings load failed", nullLogs[0]);
+
+            File.WriteAllText(missing.FilePath, "[]");
+            var throwing = new JsonSettingsStore(
+                dir.Path, _ => throw new InvalidOperationException("logger failed"));
+            Assert.True(throwing.Current.StartWithWindows);
+        });
+
+        t.Add("settings.concurrent-saves-do-not-corrupt", async () =>
+        {
+            using var dir = new TestTempDir();
+            var logs = new List<string>();
+            var store = new JsonSettingsStore(dir.Path, message =>
+            {
+                lock (logs)
+                {
+                    logs.Add(message);
+                }
+            });
+            store.Current.SetAutoConnectEnabled("redmi", false);
+            store.Current.SetVolume("redmi", 0.4f);
+            store.Save();
+
+            const int workers = 8;
+            const int iterations = 25;
+            using var start = new Barrier(workers);
+            var tasks = Enumerable.Range(0, workers)
+                .Select(_ => Task.Factory.StartNew(
+                    () =>
+                    {
+                        if (!start.SignalAndWait(TimeSpan.FromSeconds(15)))
+                        {
+                            throw new AssertException("Concurrent save workers did not start in time.");
+                        }
+
+                        for (var i = 0; i < iterations; i++)
+                        {
+                            store.Save();
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default))
+                .ToArray();
+
+            await Task.WhenAll(tasks);
+
+            Assert.Equal(0, logs.Count);
+            Assert.False(File.Exists(store.FilePath + ".tmp"));
+            var reloaded = new JsonSettingsStore(dir.Path).Current;
+            Assert.False(reloaded.IsAutoConnectEnabled("redmi"));
+            Assert.Near(0.4f, reloaded.GetVolume("redmi"), 0.0001f);
         });
     }
 }
