@@ -639,7 +639,7 @@ t.Add("logging.writes-and-rotates", () =>
 - `BluetoothLink` 只保留 `QueryAsync`/`IsSameDevice`/ID 解析；移除 `Loc`、详情查询。
 - `AppLog`：线程安全追加；初始化目录；`FilePath` 默认 `%APPDATA%\BTAudioBridge\app.log`；写入超 `maxBytes` 时把当前文件 `Move` 为 `.1`（覆盖旧 `.1`）再重建；异常吞掉不影响主流程。
 
-- [ ] **Step 3: 扩展 AudioProbe 并真机打开 A2DP**
+- [x] **Step 3: 扩展 AudioProbe 并真机打开 A2DP**
 
 `--open <substr> --seconds N`：`AppLog.Initialize` 到临时目录；创建 `AudioSinkService`；订阅事件打印；`Start()`；等 `EnumerationCompleted`（最多 5 秒）；按名字子串找设备 id；`ConnectAsync`；打印 `IsOpened`；等待 N 秒；`Disconnect`；打印结果；退出码 0/1。
 
