@@ -127,7 +127,7 @@
 **Steps:**
 - [x] **Step 1:** 真实设备验证（与用户）：安装/运行 1.1.0；系统主音量 40% 时输入 8.0/12.0 dB，确认明显变响且无破音；滑块仍可衰减；红米增益在托盘退出/重启程序后保留并自动应用（日志读回 12 dB）；手机音量键只改系统主音量（spike）；0 dB 恢复原行为。**OPPO 1.1.0 增益真机未重测**（OPPO 在 21:00 已移除，用户本轮仅测红米）；双设备独立增益由单元测试覆盖；映射失败警告由强制构建与单测覆盖（自然失败未复现）。
 - [x] **Step 2:** 更新 README/验证报告/计划；版本 1.1.0；`scripts/test.ps1` 全绿；`scripts/publish.ps1` 生成 1.1.0 包；安装/重启托盘驻留回归。
-- [ ] **Step 3:** 全分支 review；合并 main；推送 main + tag `v1.1.0`；发布 zip（用户网页 Release 或 PAT）。
-- [ ] **Step 4:** 标记目标完成，最终交付。
+- [x] **Step 3:** 全分支 review（`final-review-gain`: Yes，无 Critical/Important）；合并 main（`6ffa0ee`）；推送 main + tag `v1.1.0`；发布 zip（用户网页 Release 上传 `BTAudioBridge-1.1.0-win-x64.zip`）。
+- [x] **Step 4:** 标记目标完成，最终交付（`BTAudioBridge-1.1.0-win-x64.zip` 已复制到工作区根目录与 main 的 `dist`）。
 
 **Owner notes:** 真实听感必须用户确认；不伪造；已知限制按设计文档第 7 节；旧 v1.0.0 设置文件升级路径必须真实验证（至少启动加载）。
