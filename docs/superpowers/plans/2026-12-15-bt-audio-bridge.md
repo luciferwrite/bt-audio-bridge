@@ -859,13 +859,13 @@ git commit -m "feat: add tray app shell, single instance and startup lifecycle"
 - Consumes: `DeviceCoordinator`、`DeviceRowViewModel`、`CanDisconnectAll`、`Devices`、`ConnectedSummary`、`TrayTooltip` 等绑定；App 的 `SetStartupEnabled`/`ShowSettings`。
 - Produces: 设计文档 §7.3 的窗口；行内按钮/开关/滑块的事件处理调用 Coordinator；关闭/最小化到托盘；`MainWindow` 不再有占位内容。
 
-- [ ] **Step 1: 实现主题资源与切换**
+- [x] **Step 1: 实现主题资源与切换**
 
 `Light.xaml`/`Dark.xaml` 定义 `BackgroundBrush`、`CardBrush`、`TextBrush`、`MutedTextBrush`、`AccentBrush`、`BorderBrush`、`DangerBrush`、`SuccessBrush`、`WarningBrush`、`SliderTrackBrush` 等；`Controls.xaml` 定义 Card、PrimaryButton、SecondaryButton、IconButton、Switch（ToggleButton）、Slider、LinkButton 样式。`App.xaml` 合并 `Controls.xaml` 与当前主题字典；`ThemeManager` 读 `HKCU\...\Themes\Personalize\AppsUseLightTheme`，在 `SystemEvents.UserPreferenceChanged` 时切换字典；App 启动时初始化并在退出时退订；默认浅色。不要在 Core 中引用 WPF 类型。
 
-- [ ] **Step 2: 写 MainWindow 布局与绑定**
+- [x] **Step 2: 写 MainWindow 布局与绑定**
 
-窗口约 600×560，标准标题栏，居中，`ResizeMode=NoResize`（设备多时列表内滚动）；`Icon` 用 exe 图标。结构：
+窗口约 600×560，标准标题栏，居中，`ResizeMode=CanMinimize`（不可调整大小但保留标题栏最小化按钮；设备多时列表内滚动）；`Icon` 用 exe 图标。结构：
 - 头部：标题“蓝牙声桥”、副标题“手机声音，电脑播放”、`ConnectedSummary`、刷新按钮（`Click=OnRefreshClick`）。
 - 设备列表：`ItemsControl ItemsSource="{Binding Devices}"`，`ScrollViewer`；`DataTemplate` 卡片：
   - 状态点 + 设备名（`Name`，过长省略 + Tooltip 全名）；状态文本（`StatusText`）。
@@ -877,7 +877,7 @@ git commit -m "feat: add tray app shell, single instance and startup lifecycle"
 - 页脚：`ToggleButton` 开机自启（`Click=OnStartupClick`；`IsChecked` 由代码后置 `SetStartupState` 同步）；“全部断开”按钮 `IsEnabled="{Binding CanDisconnectAll}"`、`Click=OnDisconnectAllClick`；“打开蓝牙设置”；小字“关闭窗口后仍在托盘运行”。
 - 背景/卡片/文字/按钮颜色走 DynamicResource；明暗切换即时生效。
 
-- [ ] **Step 3: 实现代码后置事件**
+- [x] **Step 3: 实现代码后置事件**
 
 - `OnPrimaryActionClick`：取 `Button.DataContext as DeviceRowViewModel`；`IsConnected` → `DisconnectAsync(id)`，否则 `ConnectAsync(id)`；异步方法用 `async void` 仅限事件入口，内部 `try/catch` 写 `AppLog`，不抛到 UI。
 - `OnReconnectClick` → `ReconnectAsync`；`OnAutoConnectClick`：读取当前行 `AutoConnect`，调用 `SetAutoConnect(id, !row.AutoConnect)`（不要直接依赖控件 IsChecked 的中间态）；`OnVolumeChanged`：取 slider 的 DataContext；若 `Math.Abs(slider.Value - row.VolumePercent) > 0.5` 则 `SetVolume(id, (int)Math.Round(slider.Value))`，避免绑定回写循环；`OnRefreshClick` → `RefreshDevices()`；`OnDisconnectAllClick` → `DisconnectAllAsync()`；`OnOpenBluetoothSettingsClick` → 启动 `ms-settings:bluetooth`。
@@ -885,7 +885,7 @@ git commit -m "feat: add tray app shell, single instance and startup lifecycle"
 - `Closing`：非 `AllowClose` 时 `e.Cancel=true; HideToTray()`；`StateChanged` 最小化时 `HideToTray()`；`ShowFromTray()` 恢复 `ShowInTaskbar=true`、Show、Normal、Activate。
 - `StartupToggle` 的初始状态由 App 在窗口构造后调用 `SetStartupState`；订阅 App 的启动状态变化同步。
 
-- [ ] **Step 4: 构建、截图与视觉检查**
+- [x] **Step 4: 构建、截图与视觉检查**
 
 Run: `pwsh -NoProfile -File scripts/build.ps1`；启动 App 不传 `--minimized`；确认红米自动连接后截图窗口（可用系统截图工具或 PowerShell `System.Drawing` 截屏）。检查：
 - 已连接行：绿色点、设备名、状态、开关、↻、断开、音量滑块/百分比。
@@ -895,7 +895,7 @@ Run: `pwsh -NoProfile -File scripts/build.ps1`；启动 App 不传 `--minimized`
 - 键盘 Tab 顺序、滑块键盘可调、Tooltip 存在。
 将截图保存到 `docs/superpowers/verification/`（或 README 引用；不要提交机器私有路径）。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/BTAudioBridge
