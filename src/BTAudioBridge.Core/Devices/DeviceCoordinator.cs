@@ -1,0 +1,2104 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using BTAudioBridge.Core.Audio;
+using BTAudioBridge.Core.Models;
+using BTAudioBridge.Core.Settings;
+using BTAudioBridge.Core.Text;
+
+namespace BTAudioBridge.Core.Devices;
+
+/// <summary>
+/// Single owner of the device list, connection lifecycle and auto-connect loops. Audio/volume events
+/// are marshalled onto the UI thread through <see cref="IUiDispatcher"/>; user commands are expected
+/// to be called on the UI thread. Every connect/disconnect/reconnect for one device is serialized by
+/// a per-device <see cref="SemaphoreSlim"/>, and a run-scoped manual-disconnect hold (never persisted)
+/// always wins over auto-connect: a late <c>Opened</c> event cannot flip a row back to connected while
+/// a hold is set. The coordinator does not own the services: the app disposes the audio/volume
+/// services, <see cref="ShutdownAsync"/> only cancels loops, disconnects and clears active volumes.
+/// </summary>
+public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
+{
+    private const int ShutdownLoopWaitMs = 2000;
+
+    private readonly object _sync = new();
+
+    private readonly IAudioSinkService _audio;
+    private readonly IDeviceVolumeService _volume;
+    private readonly ISettingsStore _settings;
+    private readonly IUiDispatcher _ui;
+    private readonly Action<string>? _log;
+
+    private readonly TimeSpan _unexpectedDisconnectDelay;
+    private readonly TimeSpan _openedConfirmDelay;
+    private readonly TimeSpan[] _linkedRetryDelays;
+    private readonly TimeSpan[] _wakeRetryDelays;
+    private readonly int _maxWakeAttempts;
+    private readonly TimeSpan _notLinkedPollInterval;
+    private readonly TimeSpan _notLinkedWakeInterval;
+
+    private readonly ObservableCollection<DeviceRowViewModel> _devices = new();
+    private readonly Dictionary<string, DeviceRowViewModel> _byId = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SemaphoreSlim> _gates = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _manualDisconnects = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LoopState> _loops = new(StringComparer.Ordinal);
+    private readonly List<Task> _loopTasks = new();
+    private readonly Dictionary<string, FailureRecord> _lastFailures = new(StringComparer.Ordinal);
+    private Dictionary<string, float> _publishedActive = new(StringComparer.Ordinal);
+
+    private bool _started;
+    private bool _enumerationDone;
+    private bool _shuttingDown;
+    private bool _disposed;
+
+    private bool _canDisconnectAll;
+    private int _connectedCount;
+    private string _connectedSummary = UiText.ConnectedSummaryNone;
+    private string _trayTooltip = UiText.TrayTooltipIdle;
+    private bool _hasDevices;
+
+    /// <summary>
+    /// Creates a coordinator over the real (or fake) services. All arguments except
+    /// <paramref name="options"/> and <paramref name="log"/> are required.
+    /// </summary>
+    public DeviceCoordinator(
+        IAudioSinkService audio,
+        IDeviceVolumeService volume,
+        ISettingsStore settings,
+        IUiDispatcher ui,
+        AutoConnectOptions? options = null,
+        Action<string>? log = null)
+    {
+        ArgumentNullException.ThrowIfNull(audio);
+        ArgumentNullException.ThrowIfNull(volume);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(ui);
+
+        _audio = audio;
+        _volume = volume;
+        _settings = settings;
+        _ui = ui;
+        _log = log;
+
+        var effective = options ?? new AutoConnectOptions();
+        _unexpectedDisconnectDelay = NormalizeDelay(effective.UnexpectedDisconnectDelay);
+        _openedConfirmDelay = NormalizeDelay(effective.OpenedConfirmDelay);
+        _linkedRetryDelays = NormalizeDelays(effective.LinkedRetryDelays);
+        _wakeRetryDelays = NormalizeDelays(effective.WakeRetryDelays);
+        _maxWakeAttempts = Math.Max(0, effective.MaxWakeAttempts);
+        _notLinkedPollInterval = NormalizeDelay(effective.NotLinkedPollInterval);
+        _notLinkedWakeInterval = NormalizeDelay(effective.NotLinkedWakeInterval);
+    }
+
+    /// <inheritdoc />
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    /// <summary>The device rows in discovery order, bound by the settings window.</summary>
+    public ObservableCollection<DeviceRowViewModel> Devices => _devices;
+
+    /// <summary>
+    /// Whether "disconnect all" is currently meaningful: some row is connected/connecting/reconnecting,
+    /// or some row has auto-connect on and is not manually held or unsupported.
+    /// </summary>
+    public bool CanDisconnectAll => _canDisconnectAll;
+
+    /// <summary>Number of rows whose connection currently exists (including failed disconnects).</summary>
+    public int ConnectedCount => _connectedCount;
+
+    /// <summary>"已连接 N 台" or "未连接".</summary>
+    public string ConnectedSummary => _connectedSummary;
+
+    /// <summary>"蓝牙声桥 · 已连接 N 台" or "蓝牙声桥 · 后台运行中".</summary>
+    public string TrayTooltip => _trayTooltip;
+
+    /// <summary>Whether at least one paired A2DP sink device is known.</summary>
+    public bool HasDevices => _hasDevices;
+
+    /// <summary>
+    /// Subscribes to the audio/volume events and starts both services. Safe to call more than once;
+    /// after <see cref="Dispose"/> it does nothing.
+    /// </summary>
+    public void Start()
+    {
+        lock (_sync)
+        {
+            if (_disposed || _started)
+            {
+                return;
+            }
+
+            _started = true;
+        }
+
+        _audio.DeviceFound += OnDeviceFound;
+        _audio.DeviceLost += OnDeviceLost;
+        _audio.ConnectionChanged += OnConnectionChanged;
+        _audio.EnumerationCompleted += OnEnumerationCompleted;
+        _volume.Changed += OnVolumeChanged;
+
+        try
+        {
+            _audio.Start();
+        }
+        catch (Exception ex)
+        {
+            Log($"启动设备枚举失败：{ex.GetType().Name}: {ex.Message}");
+        }
+
+        try
+        {
+            _volume.Start();
+        }
+        catch (Exception ex)
+        {
+            Log($"启动音量服务失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Restarts device enumeration without changing existing connections, manual-disconnect holds,
+    /// auto-connect switches or volumes.
+    /// </summary>
+    public void RefreshDevices()
+    {
+        lock (_sync)
+        {
+            if (_disposed || _shuttingDown)
+            {
+                return;
+            }
+        }
+
+        Log("刷新设备列表");
+        try
+        {
+            _audio.Refresh();
+        }
+        catch (Exception ex)
+        {
+            Log($"刷新设备列表失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Manual connect: clears the run-scoped hold, cancels the auto loop, then opens the sink through
+    /// the per-device gate. A failure is shown as <see cref="DeviceStatus.ConnectFailed"/> with the
+    /// event's actionable detail; the auto loop is re-armed when auto-connect is on. Unsupported is
+    /// preserved and never auto-retried. If a hold is set while the connect is in flight (for example
+    /// "disconnect all"), the late connection is disconnected again and the row ends manually
+    /// disconnected.
+    /// </summary>
+    public async Task ConnectAsync(string id)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        DeviceRowViewModel? row;
+        lock (_sync)
+        {
+            if (_disposed || _shuttingDown)
+            {
+                return;
+            }
+
+            if (!_byId.TryGetValue(id, out row))
+            {
+                Log($"手动连接：未知设备 '{id}'");
+                return;
+            }
+
+            if (row.Status == DeviceStatus.Unsupported)
+            {
+                return;
+            }
+
+            _manualDisconnects.Remove(id);
+            CancelAutoLoopLocked(id);
+        }
+
+        var gate = GateFor(id);
+        await gate.WaitAsync();
+
+        try
+        {
+            var proceed = false;
+            lock (_sync)
+            {
+                if (_disposed || _shuttingDown)
+                {
+                    return;
+                }
+
+                if (!_byId.TryGetValue(id, out row))
+                {
+                    return;
+                }
+
+                if (row.Status == DeviceStatus.Unsupported)
+                {
+                    return;
+                }
+
+                if (_manualDisconnects.Contains(id))
+                {
+                    // 全部断开在等门期间重新立了 hold：手动连接让位，保持手动断开。
+                    row.ApplyStatus(DeviceStatus.ManualDisconnected);
+                    RefreshDerivedLocked();
+                    return;
+                }
+
+                if (row.IsConnected)
+                {
+                    return;
+                }
+
+                _lastFailures.Remove(id);
+                row.ApplyStatus(DeviceStatus.Connecting);
+                RefreshDerivedLocked();
+                proceed = true;
+            }
+
+            if (!proceed)
+            {
+                return;
+            }
+
+            if (IsAudioOpened(id))
+            {
+                // 底层已经打开、只是界面还停在未连接：直接同步为已连接，避免重复 OpenAsync。
+                lock (_sync)
+                {
+                    if (!_disposed && _byId.TryGetValue(id, out row) && row.Status != DeviceStatus.Unsupported)
+                    {
+                        row.ApplyStatus(DeviceStatus.Connected);
+                    }
+
+                    PublishActiveVolumesLocked();
+                    RefreshDerivedLocked();
+                }
+
+                return;
+            }
+
+            var connectResult = false;
+            string? errorDetail = null;
+            try
+            {
+                connectResult = await _audio.ConnectAsync(id);
+            }
+            catch (Exception ex)
+            {
+                errorDetail = $"{ex.GetType().Name}: {ex.Message}";
+                Log($"连接 {id} 时出错：{errorDetail}");
+            }
+
+            var opened = false;
+            if (connectResult)
+            {
+                await DelayQuietlyAsync(_openedConfirmDelay);
+                opened = IsAudioOpened(id);
+            }
+
+            var audioConnected = opened || IsAudioConnected(id);
+            var needDisconnect = false;
+
+            lock (_sync)
+            {
+                if (_disposed || !_byId.TryGetValue(id, out row))
+                {
+                    needDisconnect = audioConnected;
+                }
+                else
+                {
+                    _lastFailures.TryGetValue(id, out var failure);
+                    var unsupported = row.Status == DeviceStatus.Unsupported
+                        || failure?.Status == DeviceStatus.Unsupported;
+                    if (unsupported)
+                    {
+                        if (row.Status != DeviceStatus.Unsupported)
+                        {
+                            row.ApplyStatus(DeviceStatus.Unsupported, failure?.Detail);
+                        }
+
+                        CancelAutoLoopLocked(id);
+                        PublishActiveVolumesLocked();
+                        RefreshDerivedLocked();
+                    }
+                    else if (_manualDisconnects.Contains(id) || _shuttingDown)
+                    {
+                        needDisconnect = audioConnected;
+                        row.ApplyStatus(_manualDisconnects.Contains(id)
+                            ? DeviceStatus.ManualDisconnected
+                            : DeviceStatus.Disconnected);
+                        RefreshDerivedLocked();
+                    }
+                    else if (opened)
+                    {
+                        row.ApplyStatus(DeviceStatus.Connected);
+                        PublishActiveVolumesLocked();
+                        RefreshDerivedLocked();
+                    }
+                    else
+                    {
+                        row.ApplyStatus(DeviceStatus.ConnectFailed, failure?.Detail ?? errorDetail);
+                        RefreshDerivedLocked();
+                    }
+                }
+            }
+
+            if (needDisconnect)
+            {
+                var (disconnectSucceeded, disconnectDetail) = DisconnectAudioWithResult(id);
+                lock (_sync)
+                {
+                    if (!_disposed && _byId.TryGetValue(id, out row) && row.Status != DeviceStatus.Unsupported)
+                    {
+                        if (_manualDisconnects.Contains(id))
+                        {
+                            if (disconnectSucceeded)
+                            {
+                                row.ApplyStatus(DeviceStatus.ManualDisconnected);
+                            }
+                            else
+                            {
+                                row.ApplyStatus(DeviceStatus.DisconnectFailed, disconnectDetail);
+                            }
+                        }
+                        else
+                        {
+                            row.ApplyStatus(DeviceStatus.Disconnected);
+                        }
+                    }
+
+                    PublishActiveVolumesLocked();
+                    RefreshDerivedLocked();
+                }
+            }
+
+            // 失败且自动开时，把自动循环重新拉起来在后台重试；hold/Unsupported/已连接/退出时不启动。
+            lock (_sync)
+            {
+                if (!_disposed && !_shuttingDown
+                    && _byId.TryGetValue(id, out row)
+                    && row.AutoConnect
+                    && !_manualDisconnects.Contains(id)
+                    && row.Status != DeviceStatus.Unsupported
+                    && !row.IsConnected)
+                {
+                    EnsureAutoLoopLocked(row);
+                }
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Manual disconnect: sets the run-scoped hold first, cancels the auto loop, then disconnects under
+    /// the per-device gate. A row that was not connected becomes <see cref="DeviceStatus.ManualDisconnected"/>
+    /// without touching the audio service. A failed disconnect keeps the connection and shows
+    /// <see cref="DeviceStatus.DisconnectFailed"/> with the reason; the hold stays either way.
+    /// </summary>
+    public async Task DisconnectAsync(string id)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        DeviceRowViewModel? row;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (!_byId.TryGetValue(id, out row))
+            {
+                Log($"手动断开：未知设备 '{id}'");
+                return;
+            }
+
+            if (row.Status == DeviceStatus.Unsupported)
+            {
+                return;
+            }
+
+            _manualDisconnects.Add(id);
+            CancelAutoLoopLocked(id);
+        }
+
+        await DisconnectRowCoreAsync(row, isShutdown: false);
+    }
+
+    /// <summary>
+    /// "Disconnect all": sets a run-scoped hold and cancels the auto loop for every non-Unsupported
+    /// row (Unsupported rows are left untouched), then disconnects connected/connecting rows through
+    /// their gates and marks the remaining rows manually disconnected. In-flight connects are waited
+    /// for and disconnected afterwards, so a late Opened cannot win.
+    /// </summary>
+    public async Task DisconnectAllAsync()
+    {
+        var gateRows = new List<DeviceRowViewModel>();
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            foreach (var row in _devices.ToArray())
+            {
+                if (row.Status == DeviceStatus.Unsupported)
+                {
+                    continue;
+                }
+
+                _manualDisconnects.Add(row.Id);
+                CancelAutoLoopLocked(row.Id);
+                if (NeedsGateForDisconnect(row))
+                {
+                    gateRows.Add(row);
+                }
+                else
+                {
+                    row.ApplyStatus(DeviceStatus.ManualDisconnected);
+                }
+            }
+
+            RefreshDerivedLocked();
+        }
+
+        if (gateRows.Count > 0)
+        {
+            await Task.WhenAll(gateRows.Select(row => DisconnectRowCoreAsync(row, isShutdown: false)));
+        }
+
+        lock (_sync)
+        {
+            if (!_disposed)
+            {
+                RefreshDerivedLocked();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Reconnect (↻): clears the hold, cancels the auto loop, shows <see cref="DeviceStatus.Reconnecting"/>,
+    /// disconnects the old connection (result ignored), opens a new one and confirms it. Auto-connect
+    /// switch and volume are untouched; on failure the row shows the event's reason and auto-connect
+    /// is re-armed when enabled.
+    /// </summary>
+    public async Task ReconnectAsync(string id)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        DeviceRowViewModel? row;
+        lock (_sync)
+        {
+            if (_disposed || _shuttingDown)
+            {
+                return;
+            }
+
+            if (!_byId.TryGetValue(id, out row))
+            {
+                Log($"重新连接：未知设备 '{id}'");
+                return;
+            }
+
+            if (row.Status == DeviceStatus.Unsupported)
+            {
+                return;
+            }
+
+            _manualDisconnects.Remove(id);
+            CancelAutoLoopLocked(id);
+            row.ApplyStatus(DeviceStatus.Reconnecting);
+            RefreshDerivedLocked();
+        }
+
+        var gate = GateFor(id);
+        await gate.WaitAsync();
+
+        try
+        {
+            lock (_sync)
+            {
+                if (_disposed || _shuttingDown)
+                {
+                    return;
+                }
+
+                if (!_byId.TryGetValue(id, out row) || row.Status == DeviceStatus.Unsupported)
+                {
+                    return;
+                }
+
+                if (_manualDisconnects.Contains(id))
+                {
+                    row.ApplyStatus(DeviceStatus.ManualDisconnected);
+                    RefreshDerivedLocked();
+                    return;
+                }
+
+                _lastFailures.Remove(id);
+            }
+
+            // 旧连接能断就断；不存在或失败都直接尝试重新打开。hold 已清，Reconnecting 状态由本流程负责。
+            CallDisconnect(id);
+            lock (_sync)
+            {
+                _lastFailures.Remove(id);
+            }
+
+            var connectResult = false;
+            string? errorDetail = null;
+            try
+            {
+                connectResult = await _audio.ConnectAsync(id);
+            }
+            catch (Exception ex)
+            {
+                errorDetail = $"{ex.GetType().Name}: {ex.Message}";
+                Log($"重新连接 {id} 时出错：{errorDetail}");
+            }
+
+            var opened = false;
+            if (connectResult)
+            {
+                await DelayQuietlyAsync(_openedConfirmDelay);
+                opened = IsAudioOpened(id);
+            }
+
+            var audioConnected = opened || IsAudioConnected(id);
+            var needDisconnect = false;
+
+            lock (_sync)
+            {
+                if (_disposed || !_byId.TryGetValue(id, out row))
+                {
+                    needDisconnect = audioConnected;
+                }
+                else
+                {
+                    _lastFailures.TryGetValue(id, out var failure);
+                    var unsupported = row.Status == DeviceStatus.Unsupported
+                        || failure?.Status == DeviceStatus.Unsupported;
+                    if (unsupported)
+                    {
+                        if (row.Status != DeviceStatus.Unsupported)
+                        {
+                            row.ApplyStatus(DeviceStatus.Unsupported, failure?.Detail);
+                        }
+
+                        CancelAutoLoopLocked(id);
+                        PublishActiveVolumesLocked();
+                        RefreshDerivedLocked();
+                    }
+                    else if (_manualDisconnects.Contains(id) || _shuttingDown)
+                    {
+                        needDisconnect = audioConnected;
+                        row.ApplyStatus(_manualDisconnects.Contains(id)
+                            ? DeviceStatus.ManualDisconnected
+                            : DeviceStatus.Disconnected);
+                        RefreshDerivedLocked();
+                    }
+                    else if (opened)
+                    {
+                        row.ApplyStatus(DeviceStatus.Connected);
+                        PublishActiveVolumesLocked();
+                        RefreshDerivedLocked();
+                    }
+                    else
+                    {
+                        row.ApplyStatus(DeviceStatus.ConnectFailed, failure?.Detail ?? errorDetail);
+                        RefreshDerivedLocked();
+                    }
+                }
+            }
+
+            if (needDisconnect)
+            {
+                var (disconnectSucceeded, disconnectDetail) = DisconnectAudioWithResult(id);
+                lock (_sync)
+                {
+                    if (!_disposed && _byId.TryGetValue(id, out row) && row.Status != DeviceStatus.Unsupported)
+                    {
+                        if (_manualDisconnects.Contains(id))
+                        {
+                            if (disconnectSucceeded)
+                            {
+                                row.ApplyStatus(DeviceStatus.ManualDisconnected);
+                            }
+                            else
+                            {
+                                row.ApplyStatus(DeviceStatus.DisconnectFailed, disconnectDetail);
+                            }
+                        }
+                        else
+                        {
+                            row.ApplyStatus(DeviceStatus.Disconnected);
+                        }
+                    }
+
+                    PublishActiveVolumesLocked();
+                    RefreshDerivedLocked();
+                }
+            }
+
+            lock (_sync)
+            {
+                if (!_disposed && !_shuttingDown
+                    && _byId.TryGetValue(id, out row)
+                    && row.AutoConnect
+                    && !_manualDisconnects.Contains(id)
+                    && row.Status != DeviceStatus.Unsupported
+                    && !row.IsConnected)
+                {
+                    EnsureAutoLoopLocked(row);
+                }
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Toggles auto-connect for one device and saves the setting. Turning it off cancels the auto loop
+    /// and leaves an existing connection alone (a disconnected row becomes <see cref="DeviceStatus.Disconnected"/>);
+    /// a manual-disconnect hold is not cleared. Turning it on clears the hold and, when disconnected,
+    /// immediately restarts the auto loop.
+    /// </summary>
+    public void SetAutoConnect(string id, bool enabled)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+
+        lock (_sync)
+        {
+            if (_disposed || _shuttingDown)
+            {
+                return;
+            }
+
+            if (!_byId.TryGetValue(id, out var row))
+            {
+                Log($"设置自动连接：未知设备 '{id}'");
+                return;
+            }
+
+            _settings.Current.SetAutoConnectEnabled(id, enabled);
+            row.SetAutoConnect(enabled);
+
+            if (!enabled)
+            {
+                CancelAutoLoopLocked(id);
+                if (!row.IsConnected && row.Status != DeviceStatus.Unsupported)
+                {
+                    row.ApplyStatus(DeviceStatus.Disconnected);
+                }
+            }
+            else
+            {
+                _manualDisconnects.Remove(id);
+                if (!row.IsConnected && row.Status != DeviceStatus.Unsupported)
+                {
+                    EnsureAutoLoopLocked(row);
+                }
+            }
+
+            RefreshDerivedLocked();
+            Log($"自动连接开关：{row.Name} → {(enabled ? "开" : "关")}");
+        }
+
+        SaveSettings();
+    }
+
+    /// <summary>
+    /// Sets the desired volume in percent (clamped 0..100), persists it, updates the row and - when the
+    /// device is connected - calls <see cref="IDeviceVolumeService.SetDesiredVolume"/>. A disconnected
+    /// device keeps the value for the next connection; no <c>SetActiveDevices</c> call is made here.
+    /// </summary>
+    public void SetVolume(string id, int percent)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        var clamped = Math.Clamp(percent, 0, 100);
+
+        lock (_sync)
+        {
+            if (_disposed || _shuttingDown)
+            {
+                return;
+            }
+
+            if (!_byId.TryGetValue(id, out var row))
+            {
+                Log($"设置音量：未知设备 '{id}'");
+                return;
+            }
+
+            _settings.Current.SetVolume(id, clamped / 100f);
+            row.SetVolumePercent(clamped);
+
+            if (row.IsConnected)
+            {
+                if (!_publishedActive.ContainsKey(id))
+                {
+                    PublishActiveVolumesLocked();
+                }
+
+                try
+                {
+                    _volume.SetDesiredVolume(id, clamped / 100f);
+                }
+                catch (Exception ex)
+                {
+                    Log($"设置音量失败：{row.Name}：{ex.GetType().Name}: {ex.Message}");
+                }
+
+                if (_publishedActive.ContainsKey(id))
+                {
+                    _publishedActive[id] = clamped / 100f;
+                }
+            }
+        }
+
+        SaveSettings();
+    }
+
+    /// <summary>
+    /// Shuts the coordinator down: marks it as shutting down, cancels every auto loop, disconnects all
+    /// rows (waiting for in-flight connects through their gates), waits for the loops best-effort and
+    /// clears the active volume set. Safe to call more than once; does not dispose the services.
+    /// </summary>
+    public async Task ShutdownAsync()
+    {
+        var gateRows = new List<DeviceRowViewModel>();
+        List<Task> loopTasks;
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _shuttingDown = true;
+            CancelAllAutoLoopsLocked();
+            loopTasks = _loopTasks.ToList();
+
+            foreach (var row in _devices.ToArray())
+            {
+                if (row.Status == DeviceStatus.Unsupported)
+                {
+                    continue;
+                }
+
+                if (NeedsGateForDisconnect(row))
+                {
+                    gateRows.Add(row);
+                }
+                else
+                {
+                    row.ApplyStatus(DeviceStatus.Disconnected);
+                }
+            }
+
+            RefreshDerivedLocked();
+        }
+
+        if (gateRows.Count > 0)
+        {
+            await Task.WhenAll(gateRows.Select(row => DisconnectRowCoreAsync(row, isShutdown: true)));
+        }
+
+        if (loopTasks.Count > 0)
+        {
+            using var waitCts = new CancellationTokenSource();
+            var timeout = Task.Delay(ShutdownLoopWaitMs, waitCts.Token);
+            await Task.WhenAny(Task.WhenAll(loopTasks), timeout);
+            waitCts.Cancel();
+        }
+
+        lock (_sync)
+        {
+            if (!_disposed)
+            {
+                PublishActiveVolumesLocked();
+                RefreshDerivedLocked();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Cancels/releases the auto loops and unsubscribes from the services and rows. Idempotent; does not
+    /// dispose the audio/volume services (the app owns them) and does not itself disconnect anything
+    /// (call <see cref="ShutdownAsync"/> for an orderly exit).
+    /// </summary>
+    public void Dispose()
+    {
+        List<LoopState> loops;
+
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _shuttingDown = true;
+            loops = _loops.Values.ToList();
+            _loops.Clear();
+            foreach (var loop in loops)
+            {
+                try
+                {
+                    loop.Cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            foreach (var row in _devices)
+            {
+                row.PropertyChanged -= OnRowPropertyChanged;
+            }
+        }
+
+        _audio.DeviceFound -= OnDeviceFound;
+        _audio.DeviceLost -= OnDeviceLost;
+        _audio.ConnectionChanged -= OnConnectionChanged;
+        _audio.EnumerationCompleted -= OnEnumerationCompleted;
+        _volume.Changed -= OnVolumeChanged;
+
+        // 正在退出的循环会在 finally 里释放自己的 CTS；已结束的循环在这里兜底释放。
+        foreach (var loop in loops)
+        {
+            if (loop.Task is { IsCompleted: true })
+            {
+                try
+                {
+                    loop.Cts.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Event marshalling
+    // ---------------------------------------------------------------------
+
+    private void OnDeviceFound(string id, string name)
+    {
+        PostToUi(() => HandleDeviceFoundLocked(id, name));
+    }
+
+    private void OnDeviceLost(string id)
+    {
+        PostToUi(() => HandleDeviceLostLocked(id));
+    }
+
+    private void OnConnectionChanged(ConnectionStateChange change)
+    {
+        PostToUi(() => HandleConnectionChangedLocked(change));
+    }
+
+    private void OnEnumerationCompleted()
+    {
+        PostToUi(HandleEnumerationCompletedLocked);
+    }
+
+    private void OnVolumeChanged(DeviceVolumeEvent change)
+    {
+        PostToUi(() => HandleVolumeChangedLocked(change));
+    }
+
+    private void PostToUi(Action action)
+    {
+        try
+        {
+            _ui.Post(() =>
+            {
+                try
+                {
+                    lock (_sync)
+                    {
+                        action();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log($"事件处理失败：{ex.GetType().Name}: {ex.Message}");
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            Log($"调度 UI 更新失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Event handlers (always run under _sync, on the UI thread in the app)
+    // ---------------------------------------------------------------------
+
+    private void HandleDeviceFoundLocked(string id, string name)
+    {
+        if (_disposed || _shuttingDown)
+        {
+            return;
+        }
+
+        if (_byId.ContainsKey(id))
+        {
+            // 已有行：刷新/重复的 DeviceFound 不动当前状态、自动开关和音量。
+            return;
+        }
+
+        var autoConnect = _settings.Current.IsAutoConnectEnabled(id);
+        var volumePercent = ToPercent(_settings.Current.GetVolume(id));
+        var row = new DeviceRowViewModel(id, name, autoConnect, volumePercent);
+        row.PropertyChanged += OnRowPropertyChanged;
+        _byId[id] = row;
+        _devices.Add(row);
+        _lastFailures.Remove(id);
+
+        row.ApplyStatus(_manualDisconnects.Contains(id)
+            ? DeviceStatus.ManualDisconnected
+            : DeviceStatus.Disconnected);
+
+        PublishActiveVolumesLocked();
+        RefreshDerivedLocked();
+        Log($"发现设备：{name}（自动连接{(autoConnect ? "开" : "关")}）");
+
+        EnsureAutoLoopLocked(row);
+    }
+
+    private void HandleDeviceLostLocked(string id)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (!_byId.TryGetValue(id, out var row))
+        {
+            return;
+        }
+
+        CancelAutoLoopLocked(id);
+        row.PropertyChanged -= OnRowPropertyChanged;
+        _byId.Remove(id);
+        _devices.Remove(row);
+        _lastFailures.Remove(id);
+        // _manualDisconnects 故意保留：手动断开按设备 ID 在本次运行内有效，设备临时消失再出现仍压住自动连接。
+
+        PublishActiveVolumesLocked();
+        RefreshDerivedLocked();
+        Log($"设备已移除：{row.Name}");
+    }
+
+    private void HandleEnumerationCompletedLocked()
+    {
+        if (_disposed || _shuttingDown)
+        {
+            return;
+        }
+
+        _enumerationDone = true;
+        foreach (var row in _devices.ToArray())
+        {
+            EnsureAutoLoopLocked(row);
+        }
+
+        RefreshDerivedLocked();
+    }
+
+    private void HandleConnectionChangedLocked(ConnectionStateChange change)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (!_byId.TryGetValue(change.DeviceId, out var row))
+        {
+            return;
+        }
+
+        if (change.Status == DeviceStatus.Unsupported)
+        {
+            ApplyUnsupportedLocked(row, change.Detail);
+            return;
+        }
+
+        if (change.Status == DeviceStatus.ConnectFailed)
+        {
+            RecordFailureLocked(row.Id, change);
+            if (row.Status != DeviceStatus.Unsupported
+                && (row.Status == DeviceStatus.Connecting
+                    || row.Status == DeviceStatus.Reconnecting
+                    || row.Status == DeviceStatus.ConnectFailed))
+            {
+                row.ApplyStatus(DeviceStatus.ConnectFailed, change.Detail);
+            }
+
+            RefreshDerivedLocked();
+            return;
+        }
+
+        if (change.Status == DeviceStatus.DisconnectFailed)
+        {
+            RecordFailureLocked(row.Id, change);
+            if (row.Status != DeviceStatus.Unsupported
+                && (row.Status == DeviceStatus.Connected || row.Status == DeviceStatus.DisconnectFailed))
+            {
+                row.ApplyStatus(DeviceStatus.DisconnectFailed, change.Detail);
+            }
+
+            RefreshDerivedLocked();
+            return;
+        }
+
+        if (change.Status == DeviceStatus.Removed)
+        {
+            HandleDeviceLostLocked(change.DeviceId);
+            return;
+        }
+
+        if (change.IsConnected)
+        {
+            if (_manualDisconnects.Contains(row.Id))
+            {
+                // 手动断开/全部断开已经立了 hold：晚到的 Opened 不能把界面变回已连接，由连接流程断开。
+                Log($"忽略晚到的已连接事件：{row.Name}（手动断开进行中）");
+                return;
+            }
+
+            if (_shuttingDown || row.Status == DeviceStatus.Unsupported)
+            {
+                return;
+            }
+
+            row.ApplyStatus(DeviceStatus.Connected);
+            _lastFailures.Remove(row.Id);
+            PublishActiveVolumesLocked();
+            RefreshDerivedLocked();
+            return;
+        }
+
+        // 其余断开事件（真实服务在 StateChanged→Closed 时发 Disconnected）：只有此前确实已连接
+        // （或断开失败但可能仍连着）且没有 hold、未在退出时，才视为意外掉线并延迟重连。
+        // Connecting/Reconnecting/ManualDisconnected 等状态由命令流程负责，不在这里覆盖。
+        if (change.Status == DeviceStatus.Disconnected
+            && (row.Status == DeviceStatus.Connected || row.Status == DeviceStatus.DisconnectFailed)
+            && !_manualDisconnects.Contains(row.Id)
+            && !_shuttingDown)
+        {
+            row.ApplyStatus(DeviceStatus.Disconnected);
+            PublishActiveVolumesLocked();
+            RefreshDerivedLocked();
+            Log($"意外断开：{row.Name}，稍后自动重连");
+            ScheduleUnexpectedReconnectLocked(row);
+        }
+    }
+
+    private void HandleVolumeChangedLocked(DeviceVolumeEvent change)
+    {
+        if (_disposed || _shuttingDown)
+        {
+            return;
+        }
+
+        if (!_byId.TryGetValue(change.DeviceId, out var row))
+        {
+            return;
+        }
+
+        switch (change.State)
+        {
+            case VolumeMapState.Warning:
+                if (!row.IsConnected)
+                {
+                    return;
+                }
+
+                row.SetVolumeWarning(true);
+                Log($"音量未映射（持续重试）：{row.Name}：{change.Detail ?? "无匹配会话"}");
+                break;
+
+            case VolumeMapState.Mapped:
+                row.SetVolumeWarning(false);
+                var readback = change.AppliedVolume.HasValue
+                    ? string.Format(CultureInfo.InvariantCulture, "{0:0}%", change.AppliedVolume.Value * 100f)
+                    : "未知";
+                Log($"音量已映射：{row.Name} 读回 {readback}"
+                    + (string.IsNullOrWhiteSpace(change.Detail) ? string.Empty : $"（{change.Detail}）"));
+                break;
+
+            case VolumeMapState.Unmapped:
+                // Unmapped 只是“还没会话”，不设置警告；警告只在超时后由 Warning 置位。
+                Log($"音量未映射：{row.Name}：{change.Detail ?? "无匹配会话"}");
+                break;
+        }
+    }
+
+    private void ApplyUnsupportedLocked(DeviceRowViewModel row, string? detail)
+    {
+        RecordFailureLocked(row.Id, new ConnectionStateChange(row.Id, false, DeviceStatus.Unsupported, detail));
+        row.ApplyStatus(DeviceStatus.Unsupported, detail);
+        CancelAutoLoopLocked(row.Id);
+        PublishActiveVolumesLocked();
+        RefreshDerivedLocked();
+        Log($"设备不支持音频接收：{row.Name}（不再自动重试）");
+    }
+
+    private void RecordFailureLocked(string id, ConnectionStateChange change)
+    {
+        _lastFailures[id] = new FailureRecord(change.Status, change.Detail);
+    }
+
+    private void OnRowPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            RefreshDerivedLocked();
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Auto-connect loops
+    // ---------------------------------------------------------------------
+
+    private bool IsAutoEligible(DeviceRowViewModel row)
+    {
+        lock (_sync)
+        {
+            return IsAutoEligibleLocked(row);
+        }
+    }
+
+    private bool IsAutoEligibleLocked(DeviceRowViewModel row)
+    {
+        return !_disposed
+            && !_shuttingDown
+            && _enumerationDone
+            && _byId.TryGetValue(row.Id, out var current)
+            && ReferenceEquals(current, row)
+            && row.AutoConnect
+            && !_manualDisconnects.Contains(row.Id)
+            && !row.IsConnected
+            && row.Status != DeviceStatus.Unsupported;
+    }
+
+    private void EnsureAutoLoopLocked(DeviceRowViewModel row)
+    {
+        if (!IsAutoEligibleLocked(row) || _loops.ContainsKey(row.Id))
+        {
+            return;
+        }
+
+        StartAutoLoopLocked(row, TimeSpan.Zero);
+    }
+
+    private void ScheduleUnexpectedReconnectLocked(DeviceRowViewModel row)
+    {
+        if (_loops.ContainsKey(row.Id) || !IsAutoEligibleLocked(row))
+        {
+            return;
+        }
+
+        StartAutoLoopLocked(row, _unexpectedDisconnectDelay);
+    }
+
+    /// <summary>Starts a loop while the caller holds <see cref="_sync"/>; one loop per device.</summary>
+    private void StartAutoLoopLocked(DeviceRowViewModel row, TimeSpan initialDelay)
+    {
+        var state = new LoopState(new CancellationTokenSource());
+        var task = Task.Run(() => AutoLoopAsync(row, initialDelay, state));
+        state.Task = task;
+        _loops[row.Id] = state;
+        _loopTasks.Add(task);
+    }
+
+    private void CancelAutoLoopLocked(string id)
+    {
+        if (_loops.Remove(id, out var state))
+        {
+            try
+            {
+                state.Cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private void CancelAllAutoLoopsLocked()
+    {
+        if (_loops.Count == 0)
+        {
+            return;
+        }
+
+        var states = _loops.Values.ToArray();
+        _loops.Clear();
+        foreach (var state in states)
+        {
+            try
+            {
+                state.Cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private async Task AutoLoopAsync(DeviceRowViewModel row, TimeSpan initialDelay, LoopState state)
+    {
+        var id = row.Id;
+        var ct = state.Cts.Token;
+
+        try
+        {
+            if (!await DelayAsync(initialDelay, ct))
+            {
+                return;
+            }
+
+            var wakeAttempts = 0;
+            long lastWakeTimestamp = 0;
+            var linkedRetryIndex = 0;
+
+            while (true)
+            {
+                if (ct.IsCancellationRequested || !IsAutoEligible(row))
+                {
+                    return;
+                }
+
+                BluetoothLinkState link;
+                try
+                {
+                    link = await _audio.QueryLinkAsync(id);
+                }
+                catch (Exception ex)
+                {
+                    Log($"查询蓝牙链路失败：{row.Name}：{ex.GetType().Name}: {ex.Message}");
+                    link = BluetoothLinkState.Unknown;
+                }
+
+                if (ct.IsCancellationRequested || !IsAutoEligible(row))
+                {
+                    return;
+                }
+
+                if (link == BluetoothLinkState.NotLinked)
+                {
+                    linkedRetryIndex = 0;
+                    var wakeAllowed = wakeAttempts < _maxWakeAttempts;
+                    if (!wakeAllowed
+                        && _notLinkedWakeInterval > TimeSpan.Zero
+                        && lastWakeTimestamp != 0
+                        && Stopwatch.GetElapsedTime(lastWakeTimestamp) >= _notLinkedWakeInterval)
+                    {
+                        // 轮询期间每隔 NotLinkedWakeInterval 允许再唤醒一次（只放行一次）。
+                        wakeAttempts = Math.Max(0, _maxWakeAttempts - 1);
+                        wakeAllowed = true;
+                    }
+
+                    if (wakeAllowed)
+                    {
+                        wakeAttempts++;
+                        lastWakeTimestamp = Stopwatch.GetTimestamp();
+                        var outcome = await TryAutoConnectAsync(row, DeviceStatus.BluetoothNotConnected, ct);
+                        if (outcome != AttemptOutcome.Retry)
+                        {
+                            return;
+                        }
+
+                        TimeSpan delay;
+                        if (wakeAttempts < _maxWakeAttempts && _wakeRetryDelays.Length > 0)
+                        {
+                            delay = _wakeRetryDelays[Math.Min(wakeAttempts - 1, _wakeRetryDelays.Length - 1)];
+                        }
+                        else
+                        {
+                            delay = _notLinkedPollInterval;
+                        }
+
+                        if (!await DelayAsync(delay, ct))
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        // 唤醒次数耗尽：报告蓝牙未连接，按 NotLinkedPollInterval 轮询链路。
+                        if (!await SetAutoStatusAsync(row, DeviceStatus.BluetoothNotConnected, ct))
+                        {
+                            return;
+                        }
+
+                        if (!await DelayAsync(_notLinkedPollInterval, ct))
+                        {
+                            return;
+                        }
+                    }
+
+                    continue;
+                }
+
+                // Linked / Unknown：链路已通（或未知不拦），按退避节奏尝试连接。
+                wakeAttempts = 0;
+                var linkedOutcome = await TryAutoConnectAsync(row, DeviceStatus.Waiting, ct);
+                if (linkedOutcome != AttemptOutcome.Retry)
+                {
+                    return;
+                }
+
+                var retryDelay = _linkedRetryDelays.Length == 0
+                    ? _notLinkedPollInterval
+                    : _linkedRetryDelays[Math.Min(linkedRetryIndex, _linkedRetryDelays.Length - 1)];
+                linkedRetryIndex++;
+                if (!await DelayAsync(retryDelay, ct))
+                {
+                    return;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"自动连接循环异常：{row.Name}：{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            CleanupLoop(row, state);
+        }
+    }
+
+    private void CleanupLoop(DeviceRowViewModel row, LoopState state)
+    {
+        lock (_sync)
+        {
+            if (_loops.TryGetValue(row.Id, out var current) && ReferenceEquals(current, state))
+            {
+                _loops.Remove(row.Id);
+            }
+
+            if (state.Task is not null)
+            {
+                _loopTasks.Remove(state.Task);
+            }
+        }
+
+        state.Cts.Dispose();
+    }
+
+    private async Task<bool> SetAutoStatusAsync(DeviceRowViewModel row, DeviceStatus status, CancellationToken ct)
+    {
+        var ok = false;
+        await RunOnUiAsync(() =>
+        {
+            if (ct.IsCancellationRequested || !IsAutoEligibleLocked(row))
+            {
+                return;
+            }
+
+            row.ApplyStatus(status);
+            RefreshDerivedLocked();
+            ok = true;
+        });
+        return ok;
+    }
+
+    /// <summary>Runs one auto-connect attempt under the per-device gate. Returns Retry on an eligible failure.</summary>
+    private async Task<AttemptOutcome> TryAutoConnectAsync(DeviceRowViewModel row, DeviceStatus failureStatus, CancellationToken ct)
+    {
+        var id = row.Id;
+        var gate = GateFor(id);
+        try
+        {
+            await gate.WaitAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return AttemptOutcome.Stop;
+        }
+
+        try
+        {
+            if (ct.IsCancellationRequested)
+            {
+                return AttemptOutcome.Stop;
+            }
+
+            var started = false;
+            await RunOnUiAsync(() =>
+            {
+                if (ct.IsCancellationRequested || !IsAutoEligibleLocked(row))
+                {
+                    return;
+                }
+
+                _lastFailures.Remove(id);
+                row.ApplyStatus(DeviceStatus.Connecting);
+                started = true;
+            });
+
+            if (!started)
+            {
+                return AttemptOutcome.Stop;
+            }
+
+            var connectResult = false;
+            string? errorDetail = null;
+            try
+            {
+                connectResult = await _audio.ConnectAsync(id);
+            }
+            catch (Exception ex)
+            {
+                errorDetail = $"{ex.GetType().Name}: {ex.Message}";
+                Log($"连接 {row.Name} 时出错：{errorDetail}");
+            }
+
+            return await ResolveAutoAttemptAsync(row, connectResult, errorDetail, failureStatus, ct);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task<AttemptOutcome> ResolveAutoAttemptAsync(
+        DeviceRowViewModel row,
+        bool connectResult,
+        string? errorDetail,
+        DeviceStatus failureStatus,
+        CancellationToken ct)
+    {
+        var id = row.Id;
+        var opened = false;
+        if (connectResult)
+        {
+            if (_openedConfirmDelay > TimeSpan.Zero)
+            {
+                try
+                {
+                    await Task.Delay(_openedConfirmDelay, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 被取消（手动断开/关闭自动/退出）时仍按结果收尾：已打开就先断开。
+                }
+            }
+
+            opened = IsAudioOpened(id);
+        }
+
+        var audioConnected = opened || IsAudioConnected(id);
+
+        // 以下状态在 UI 线程上决定；若需要断开，断开动作在锁外执行。
+        var outcome = AttemptOutcome.Stop;
+        var disconnectFirst = false;
+        var setManualAfter = false;
+        var setDisconnectedAfter = false;
+
+        await RunOnUiAsync(() =>
+        {
+            if (_disposed)
+            {
+                disconnectFirst = audioConnected;
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            if (!_byId.TryGetValue(id, out var current) || !ReferenceEquals(current, row))
+            {
+                disconnectFirst = audioConnected;
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            if (opened)
+            {
+                if (_manualDisconnects.Contains(id))
+                {
+                    // hold 优先：连接虽已打开，但要断掉并保持手动断开。
+                    disconnectFirst = true;
+                    setManualAfter = true;
+                    outcome = AttemptOutcome.Stop;
+                    return;
+                }
+
+                if (_shuttingDown)
+                {
+                    disconnectFirst = audioConnected;
+                    setDisconnectedAfter = true;
+                    outcome = AttemptOutcome.Stop;
+                    return;
+                }
+
+                // 自动开/关、手动连接/重连取消自动循环都无妨：底层已打开就如实显示已连接
+                // （关闭自动连接不主动断开已连接设备）。
+                row.ApplyStatus(DeviceStatus.Connected);
+                PublishActiveVolumesLocked();
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            _lastFailures.TryGetValue(id, out var failure);
+            if (row.Status == DeviceStatus.Unsupported || failure?.Status == DeviceStatus.Unsupported)
+            {
+                if (row.Status != DeviceStatus.Unsupported)
+                {
+                    row.ApplyStatus(DeviceStatus.Unsupported, failure?.Detail);
+                }
+
+                CancelAutoLoopLocked(id);
+                PublishActiveVolumesLocked();
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            if (_manualDisconnects.Contains(id))
+            {
+                disconnectFirst = audioConnected;
+                setManualAfter = true;
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            if (_shuttingDown)
+            {
+                disconnectFirst = audioConnected;
+                setDisconnectedAfter = true;
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            if (!row.AutoConnect)
+            {
+                // 自动连接在尝试期间被关掉：SetAutoConnect(false) 已把未连接行设为 Disconnected。
+                if (row.Status != DeviceStatus.Disconnected && row.Status != DeviceStatus.Unsupported)
+                {
+                    row.ApplyStatus(DeviceStatus.Disconnected);
+                }
+
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            if (ct.IsCancellationRequested || !IsAutoEligibleLocked(row))
+            {
+                // 手动连接/重连/其他流程接管：状态由命令流程负责，这里不覆盖。
+                outcome = AttemptOutcome.Stop;
+                return;
+            }
+
+            row.ApplyStatus(failureStatus);
+            outcome = AttemptOutcome.Retry;
+        });
+
+        var disconnectSucceeded = true;
+        string? disconnectDetail = null;
+        if (disconnectFirst)
+        {
+            (disconnectSucceeded, disconnectDetail) = DisconnectAudioWithResult(id);
+        }
+
+        if (setManualAfter || setDisconnectedAfter)
+        {
+            await RunOnUiAsync(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (!_byId.TryGetValue(id, out var current) || !ReferenceEquals(current, row))
+                {
+                    PublishActiveVolumesLocked();
+                    return;
+                }
+
+                if (row.Status == DeviceStatus.Unsupported)
+                {
+                    RefreshDerivedLocked();
+                    return;
+                }
+
+                if (setManualAfter)
+                {
+                    // hold 优先：断开成功才是手动断开；断开失败说明连接可能仍在，保留失败状态与 hold。
+                    if (disconnectSucceeded)
+                    {
+                        row.ApplyStatus(DeviceStatus.ManualDisconnected);
+                    }
+                    else
+                    {
+                        row.ApplyStatus(DeviceStatus.DisconnectFailed, disconnectDetail);
+                    }
+                }
+                else
+                {
+                    row.ApplyStatus(DeviceStatus.Disconnected);
+                }
+
+                PublishActiveVolumesLocked();
+            });
+        }
+        else if (disconnectFirst)
+        {
+            await RunOnUiAsync(PublishActiveVolumesLocked);
+        }
+
+        return outcome;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="action"/> on the UI thread under <see cref="_sync"/> and waits for it.
+    /// Only called from auto-loop/background continuations, never from a command already on the UI
+    /// thread, so the WPF dispatcher can always drain the posted work. When the coordinator is already
+    /// disposed (including a dispatcher that may be shutting down) the action runs inline so loops can
+    /// still exit.
+    /// </summary>
+    private async Task RunOnUiAsync(Action action)
+    {
+        bool disposed;
+        lock (_sync)
+        {
+            disposed = _disposed;
+        }
+
+        if (disposed)
+        {
+            lock (_sync)
+            {
+                action();
+            }
+
+            return;
+        }
+
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ui.Post(() =>
+        {
+            try
+            {
+                lock (_sync)
+                {
+                    action();
+                }
+
+                completion.TrySetResult(true);
+            }
+            catch (Exception ex)
+            {
+                Log($"UI 更新失败：{ex.GetType().Name}: {ex.Message}");
+                completion.TrySetResult(false);
+            }
+        });
+
+        await completion.Task;
+    }
+
+    // ---------------------------------------------------------------------
+    // Shared helpers
+    // ---------------------------------------------------------------------
+
+    private async Task DisconnectRowCoreAsync(DeviceRowViewModel row, bool isShutdown)
+    {
+        var id = row.Id;
+        var gate = GateFor(id);
+        await gate.WaitAsync();
+
+        try
+        {
+            bool rowConnected;
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                if (!_byId.TryGetValue(id, out var current) || !ReferenceEquals(current, row))
+                {
+                    return;
+                }
+
+                if (row.Status == DeviceStatus.Unsupported)
+                {
+                    return;
+                }
+
+                rowConnected = row.IsConnected;
+            }
+
+            var shouldDisconnect = rowConnected || IsAudioOpened(id) || IsAudioConnected(id);
+            var result = true;
+            string? detail = null;
+            if (shouldDisconnect)
+            {
+                try
+                {
+                    result = _audio.Disconnect(id, out var outDetail);
+                    detail = outDetail;
+                }
+                catch (Exception ex)
+                {
+                    result = false;
+                    detail = $"{ex.GetType().Name}: {ex.Message}";
+                    Log($"断开 {row.Name} 失败：{detail}");
+                }
+            }
+
+            lock (_sync)
+            {
+                if (_disposed)
+                {
+                    PublishActiveVolumesLocked();
+                    return;
+                }
+
+                if (!_byId.TryGetValue(id, out var current) || !ReferenceEquals(current, row))
+                {
+                    PublishActiveVolumesLocked();
+                    return;
+                }
+
+                if (row.Status == DeviceStatus.Unsupported)
+                {
+                    RefreshDerivedLocked();
+                    return;
+                }
+
+                if (isShutdown)
+                {
+                    row.ApplyStatus(DeviceStatus.Disconnected);
+                }
+                else if (result)
+                {
+                    row.ApplyStatus(DeviceStatus.ManualDisconnected);
+                }
+                else
+                {
+                    if (string.IsNullOrWhiteSpace(detail) && _lastFailures.TryGetValue(id, out var failure))
+                    {
+                        detail = failure.Detail;
+                    }
+
+                    row.ApplyStatus(DeviceStatus.DisconnectFailed, detail);
+                }
+
+                PublishActiveVolumesLocked();
+                RefreshDerivedLocked();
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private void PublishActiveVolumesLocked()
+    {
+        var active = new Dictionary<string, float>(StringComparer.Ordinal);
+        foreach (var row in _devices)
+        {
+            if (row.IsConnected)
+            {
+                active[row.Id] = row.VolumePercent / 100f;
+            }
+            else if (row.IsVolumeWarning)
+            {
+                // 断开后旧会话的警告不再适用；下次连接重新开始。
+                row.SetVolumeWarning(false);
+            }
+        }
+
+        if (ActiveSetsEqual(active, _publishedActive))
+        {
+            return;
+        }
+
+        try
+        {
+            _volume.SetActiveDevices(active);
+            _publishedActive = active;
+        }
+        catch (Exception ex)
+        {
+            Log($"更新活动音量集合失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void RefreshDerivedLocked()
+    {
+        var hasDevices = _devices.Count > 0;
+        var connectedCount = 0;
+        var canDisconnectAll = false;
+
+        foreach (var row in _devices)
+        {
+            if (row.IsConnected)
+            {
+                connectedCount++;
+            }
+
+            if (row.IsConnected
+                || row.Status == DeviceStatus.Connecting
+                || row.Status == DeviceStatus.Reconnecting
+                || (row.AutoConnect
+                    && row.Status != DeviceStatus.ManualDisconnected
+                    && row.Status != DeviceStatus.Unsupported))
+            {
+                canDisconnectAll = true;
+            }
+        }
+
+        var summary = connectedCount > 0
+            ? string.Format(CultureInfo.InvariantCulture, UiText.ConnectedSummaryFormat, connectedCount)
+            : UiText.ConnectedSummaryNone;
+        var tooltip = connectedCount > 0
+            ? string.Format(CultureInfo.InvariantCulture, UiText.TrayTooltipConnectedFormat, connectedCount)
+            : UiText.TrayTooltipIdle;
+
+        SetProperty(ref _canDisconnectAll, canDisconnectAll, nameof(CanDisconnectAll));
+        SetProperty(ref _connectedCount, connectedCount, nameof(ConnectedCount));
+        SetProperty(ref _connectedSummary, summary, nameof(ConnectedSummary));
+        SetProperty(ref _trayTooltip, tooltip, nameof(TrayTooltip));
+        SetProperty(ref _hasDevices, hasDevices, nameof(HasDevices));
+    }
+
+    private void SetProperty<T>(ref T field, T value, string propertyName)
+    {
+        if (EqualityComparer<T>.Default.Equals(field, value))
+        {
+            return;
+        }
+
+        field = value;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
+    }
+
+    private static bool NeedsGateForDisconnect(DeviceRowViewModel row)
+    {
+        return row.IsConnected
+            || row.Status == DeviceStatus.Connecting
+            || row.Status == DeviceStatus.Reconnecting;
+    }
+
+    private static bool ActiveSetsEqual(Dictionary<string, float> left, Dictionary<string, float> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        foreach (var pair in left)
+        {
+            if (!right.TryGetValue(pair.Key, out var value) || value != pair.Value)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private SemaphoreSlim GateFor(string id)
+    {
+        lock (_sync)
+        {
+            if (!_gates.TryGetValue(id, out var gate))
+            {
+                gate = new SemaphoreSlim(1, 1);
+                _gates.Add(id, gate);
+            }
+
+            return gate;
+        }
+    }
+
+    private (bool Success, string? Detail) DisconnectAudioWithResult(string id)
+    {
+        try
+        {
+            var success = _audio.Disconnect(id, out var detail);
+            return (success, detail);
+        }
+        catch (Exception ex)
+        {
+            var detail = $"{ex.GetType().Name}: {ex.Message}";
+            Log($"断开 '{id}' 时出错：{detail}");
+            return (false, detail);
+        }
+    }
+
+    private void CallDisconnect(string id)
+    {
+        _ = DisconnectAudioWithResult(id);
+    }
+
+    private bool IsAudioOpened(string id)
+    {
+        try
+        {
+            return _audio.IsOpened(id);
+        }
+        catch (Exception ex)
+        {
+            Log($"查询已打开状态失败：'{id}'：{ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private bool IsAudioConnected(string id)
+    {
+        try
+        {
+            return _audio.IsConnected(id);
+        }
+        catch (Exception ex)
+        {
+            Log($"查询连接状态失败：'{id}'：{ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static async Task DelayQuietlyAsync(TimeSpan delay)
+    {
+        if (delay > TimeSpan.Zero)
+        {
+            await Task.Delay(delay);
+        }
+    }
+
+    private static async Task<bool> DelayAsync(TimeSpan delay, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        if (delay <= TimeSpan.Zero)
+        {
+            await Task.Yield();
+            return !ct.IsCancellationRequested;
+        }
+
+        try
+        {
+            await Task.Delay(delay, ct);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    private static int ToPercent(float volume)
+    {
+        return Math.Clamp((int)Math.Round(volume * 100d, MidpointRounding.AwayFromZero), 0, 100);
+    }
+
+    private static TimeSpan NormalizeDelay(TimeSpan delay)
+    {
+        if (delay <= TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        var max = TimeSpan.FromMilliseconds(int.MaxValue);
+        return delay > max ? max : delay;
+    }
+
+    private static TimeSpan[] NormalizeDelays(IReadOnlyList<TimeSpan>? delays)
+    {
+        if (delays is null || delays.Count == 0)
+        {
+            return Array.Empty<TimeSpan>();
+        }
+
+        var result = new TimeSpan[delays.Count];
+        for (var i = 0; i < delays.Count; i++)
+        {
+            result[i] = NormalizeDelay(delays[i]);
+        }
+
+        return result;
+    }
+
+    private void SaveSettings()
+    {
+        try
+        {
+            _settings.Save();
+        }
+        catch (Exception ex)
+        {
+            Log($"保存设置失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private void Log(string message)
+    {
+        if (_log is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _log(message);
+        }
+        catch
+        {
+            // 日志尽力而为：记录器异常不能影响协调器。
+        }
+    }
+
+    private enum AttemptOutcome
+    {
+        Retry,
+        Stop,
+    }
+
+    private sealed class LoopState
+    {
+        public LoopState(CancellationTokenSource cts)
+        {
+            Cts = cts;
+        }
+
+        public CancellationTokenSource Cts { get; }
+
+        public Task? Task { get; set; }
+    }
+
+    private sealed record FailureRecord(DeviceStatus Status, string? Detail);
+}
