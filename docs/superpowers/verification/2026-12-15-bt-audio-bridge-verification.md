@@ -21,7 +21,7 @@
 |---|---|---|
 | 全量自动化测试 | `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1` | **67 通过 / 0 失败**，0 警告 / 0 错误（含 30 coordinator、4 viewmodel、33 其他）；final-review 修复后验证 |
 | A2DP 探针 happy path | `scripts/run-probe.ps1 --open REDMI --seconds 3` | exit 0；`connect=True`、`IsOpened=True`、`disconnect=True`、`IsOpenedAfterDisconnect=False`、`result=OK`（`evidence-task12-probe-open.log`） |
-| 生命周期 smoke | `scripts/smoke.ps1`（Task 9/10 运行） | 23 通过 / 0 失败 / 2 跳过（低完整性无法检查 `%APPDATA%` 与 HKCU；窗口/单实例/`--exit`/隐藏-显示通过） |
+| 生命周期 smoke | `scripts/smoke.ps1`（最终代码重跑） | 4 次重跑均 23 通过 / 0 失败 / 2 跳过（低完整性无法检查 `%APPDATA%` 与 HKCU）；另一次运行在红米链路状态切换瞬间出现 `--exit` 10 秒超时，随后清除旧进程后重跑通过，见“已知限制”第 9 条 |
 | UI 自动化（Task 10） | UIA 脚本 | 31 通过 / 0 失败；最小化 17 通过 / 0 失败（`CanMinimize=True`、真实最小化按钮隐藏到托盘、二次启动恢复 Normal） |
 | 发布 | `scripts/publish.ps1` | exit 0；284 个条目；zip 75,182,639 字节；包含 exe/Assets/NAudio/运行时/`LICENSE`/`THIRD_PARTY_NOTICES.md`/`README.md`；zip 条目与源文件哈希核对 |
 | 安装/卸载（沙箱） | `install.ps1 -InstallDir ... -NoShortcuts -NoStartup` 等 | 复制/启动/重复安装/停止/卸载/保留数据/`-PurgeData`/安全拒绝路径均通过；默认路径与快捷方式/HKCU 未在沙箱验证 |
@@ -70,6 +70,7 @@ Task 11 的完整安装/卸载安全验证记录在 `task-11-report.md`；final-
 6. **未签名 exe**：首次运行可能出现 SmartScreen“更多信息 → 仍要运行”；不签名是已接受范围。
 7. **固定窗口高度**：当前 600×560；设备多时列表内滚动（未实现随设备数增高）。
 8. **`Uninstall.cmd` 异步**：安装目录里的包装器在新窗口运行并立即返回 0；自动化请用 `scripts\uninstall.ps1`。
+9. **一次 `--exit` 慢退出的观察**：在真机验证期间的一次 smoke 运行中（19:43 左右，红米 A2DP 链路状态可能正在切换），`--exit` helper 等待 10 秒超时返回 2，主进程稍后才退出；随后连续重跑 4 次 smoke 均通过（23/0/2），单独对启动中/已连接状态做 7 次退出计时也均在约 0.4–2.4 秒内退出。安装/卸载脚本在 helper 返回后仍继续轮询进程（最多约 15 秒），不会把超时误判为已完成。该偶发现象未复现，记录待观察；若正常安装后再次出现，将作为退出路径问题排查。
 
 ## 5. 待办（Task 12 剩余）
 
