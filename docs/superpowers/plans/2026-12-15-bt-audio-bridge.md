@@ -482,7 +482,7 @@ git commit -m "feat: parse A2DP loopback session identifiers and match devices"
   - `DeviceVolumeService(IAudioSessionSource source, DeviceVolumeOptions? options = null, Action<string>? log = null)`
 - Consumes: `SessionIdentifierParser`/`AudioDeviceMatcher` 不直接依赖；真实源在 Task 6。
 
-- [ ] **Step 1: 写失败测试与假源**
+- [x] **Step 1: 写失败测试与假源**
 
 `FakeAudioSessionSource` 按设备持有 `SessionKey` 与 `Volume`（共享状态）；`Bind(ids)` 为每个有会话的 id 返回 `FakeBinding`；`FakeBinding.Volume` 读写共享值、`Dispose` 计数。测试选项：`ScanInterval=20ms`、`UnmappedWarningDelay=60ms`。
 
@@ -527,12 +527,12 @@ t.Add("volume.does-not-overwrite-external-mixer", async () =>
 - `volume.removed-device-stops`：移除后不再应用、不产生新事件；fake binding `Disposed > 0`。
 - `volume.dispose-stops-worker`：`Dispose` 后 source 被释放，无异常。
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter volume`
 Expected: 编译失败。
 
-- [ ] **Step 3: 实现 DeviceVolumeService**
+- [x] **Step 3: 实现 DeviceVolumeService**
 
 专用后台线程（或长任务）执行扫描；`SetActiveDevices/SetDesiredVolume/RemoveDevice` 用锁更新状态并 `AutoResetEvent.Set()`；循环在没有活动设备时等待信号，否则最多等 `ScanInterval`。每轮：快照活动设备与目标音量 → `source.Bind(activeIds)` → 按 `DeviceId` 分组 → 对每个活动设备：
 - 有 binding：若 `SessionKey` 变化或没有已应用记录或目标与已应用差 >0.001，则对**所有**匹配 binding 写 `Volume=目标`，读回第一个；记录 `_applied[id]=(combinedKey,target)`；发 `Mapped`；清除 unmapped 计时/警告。若外部已改且无需应用，则只保持记录、不发 repeat 事件（可发一次 Mapped/Unmapped 状态变化，避免刷屏）。
@@ -541,12 +541,12 @@ Expected: 编译失败。
 - 事件在后台线程同步调用订阅者；Coordinator 负责切 UI 线程。
 - 只对活动设备操作；不要把未活动设备的会话音量改掉。
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter volume`
 Expected: 8 个 `volume.*` PASS；无 flaky（超时 2 秒，选项用 20ms/60ms）。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/BTAudioBridge.Core/Audio tests/BTAudioBridge.Tests
