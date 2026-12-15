@@ -682,7 +682,7 @@ git commit -m "feat: port multi-device A2DP sink service from BTAudioSink"
   - `DeviceCoordinator : INotifyPropertyChanged, IDisposable`：构造 `(IAudioSinkService audio, IDeviceVolumeService volume, ISettingsStore settings, IUiDispatcher ui, AutoConnectOptions? options=null, Action<string>? log=null)`；`ObservableCollection<DeviceRowViewModel> Devices`、`bool CanDisconnectAll`、`int ConnectedCount`、`string ConnectedSummary`、`string TrayTooltip`、`bool HasDevices`；`Start()`、`RefreshDevices()`、`Task ConnectAsync(string id)`、`Task DisconnectAsync(string id)`、`Task DisconnectAllAsync()`、`Task ReconnectAsync(string id)`、`void SetAutoConnect(string id, bool enabled)`、`void SetVolume(string id, int percent)`、`Task ShutdownAsync()`。
 - Consumes: `IAudioSinkService`（Task 7）、`IDeviceVolumeService`/`DeviceVolumeEvent`（Task 5）、`ISettingsStore`（Task 2）。
 
-- [ ] **Step 1: 写 ViewModel 测试**
+- [x] **Step 1: 写 ViewModel 测试**
 
 ```csharp
 t.Add("viewmodel.status-and-actions", () =>
@@ -706,7 +706,7 @@ t.Add("viewmodel.status-and-actions", () =>
 });
 ```
 
-- [ ] **Step 2: 写 Coordinator 测试与假实现（先失败）**
+- [x] **Step 2: 写 Coordinator 测试与假实现（先失败）**
 
 假实现约定：`FakeAudioSinkService` 提供 `AddDevice(id,name,link)`、`CompleteEnumeration()`、`SetLink(id,state)`、`SetConnectResult(id, bool opened, bool block=false)`、`SimulateUnexpectedClose(id)`、`ConnectCalls`、`DisconnectCalls`、`IsOpened`；`FakeDeviceVolumeService` 记录 `Active`、`Desired`、可 `RaiseMapped(id, volume)`/`RaiseWarning(id)`；`FakeSettingsStore` 内存实现 + `SaveCount`。`TestHarness`（测试内部类）组装 FakeAudio/FakeVolume/FakeSettings/InlineDispatcher/Coordinator；`FastOptions` 定义毫秒级 `AutoConnectOptions`。测试选项用毫秒级（如 `LinkedRetryDelays=[20ms,20ms]`、`WakeRetryDelays=[10ms]`、`NotLinkedPollInterval=10ms`、`NotLinkedWakeInterval=50ms`、`UnexpectedDisconnectDelay=20ms`、`OpenedConfirmDelay=5ms`）。
 
@@ -749,16 +749,16 @@ t.Add("coordinator.manual-disconnect-holds", async () =>
 });
 ```
 
-- [ ] **Step 3: 运行确认失败**
+- [x] **Step 3: 运行确认失败**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter coordinator`
 Expected: 编译失败。
 
-- [ ] **Step 4: 实现 ViewModel/UiText**
+- [x] **Step 4: 实现 ViewModel/UiText**
 
 状态文案：Connected “已连接 · 独立音量”；Connecting “正在连接…”；Reconnecting “正在重新连接…”；BluetoothNotConnected “手机蓝牙未连接 · 正在尝试连接”；Waiting “等待手机…（后台自动重试）”；ManualDisconnected “已手动断开 · 本次运行不会自动重连”；Disconnected “未连接”；Unsupported “此设备不支持音频接收”；ConnectFailed/DisconnectFailed 使用 `Detail` 或默认“连接失败”/“断开失败”。`StatusText = Detail ?? default`。按钮：Connected/DisconnectFailed→“断开”；Connecting/Reconnecting→“连接中…”；ConnectFailed→“重试”；Unsupported→“不可用”；其余→“连接”。`IsConnected = Status is Connected or DisconnectFailed`；`IsBusy = Connecting or Reconnecting`；`CanReconnect = IsConnected`；`CanUsePrimaryAction = !IsBusy && Status != Unsupported`。`ApplyStatus` 清/设 Detail 并通知所有派生属性；`SetVolumePercent` clamp 0..100 并通知；`SetAutoConnect` 通知。所有属性变更在 UI 线程（由 Coordinator 保证）。
 
-- [ ] **Step 5: 实现 Coordinator**
+- [x] **Step 5: 实现 Coordinator**
 
 必须按以下行为实现（具体锁/门用 `SemaphoreSlim` per device，避免自动流程和手动操作同时打一台设备）：
 - 事件（DeviceFound/Lost/ConnectionChanged/EnumerationCompleted/Volume.Changed）全部经 `_ui.Post` 进入；命令方法在 UI 线程调用；`Start` 订阅并 `_audio.Start()`、`_volume.Start()`。
@@ -772,12 +772,12 @@ Expected: 编译失败。
 - 派生属性：订阅每行 PropertyChanged；`CanDisconnectAll` 为“任一 Connected/Connecting/Reconnecting，或任一 AutoConnect 且 Status 不是 ManualDisconnected 也不是 Unsupported”；`ConnectedCount` 统计 IsConnected；`ConnectedSummary` “已连接 N 台”/“未连接”；`TrayTooltip` “蓝牙声桥 · 已连接 N 台”/“蓝牙声桥 · 后台运行中”；`HasDevices`；全部变化时 RaisePropertyChanged。`ShutdownAsync`：置 `_shuttingDown`、取消所有循环、断开所有连接、等待循环退出（尽力）、清活动音量；`Dispose` 取消/释放 CTS 并退订；不负责释放 audio/volume（App 负责）。
 - 手动断开后“重启恢复自动”由新进程/新建 Coordinator 时 `_manualDisconnects` 为空自然实现；设置里的自动禁用列表保留。
 
-- [ ] **Step 6: 运行确认通过**
+- [x] **Step 6: 运行确认通过**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter viewmodel`；`pwsh -NoProfile -File scripts/test.ps1 -Filter coordinator`
 Expected: 所有 viewmodel/coordinator 测试 PASS；重点检查竞态测试不超时/flaky。若偶发失败，修 Coordinator 而不是放宽断言。
 
-- [ ] **Step 7: 提交**
+- [x] **Step 7: 提交**
 
 ```bash
 git add src/BTAudioBridge.Core/Devices src/BTAudioBridge.Core/Text tests
