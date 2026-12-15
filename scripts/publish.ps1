@@ -217,6 +217,18 @@ foreach ($item in $packageSources) {
     Copy-Item -LiteralPath $sourcePath -Destination $destinationPath -Force
 }
 
+# 3a. The packaged installer scripts contain Chinese literals and must keep a UTF-8 BOM: Windows
+#     PowerShell 5.1 reads BOM-less scripts as ANSI, which garbles the literals and makes the script
+#     fail to parse (a real user hit this after a comment-only edit stripped the BOM). Fail the publish
+#     instead of shipping an unparseable installer.
+foreach ($bomScript in @('scripts\install.ps1', 'scripts\uninstall.ps1')) {
+    $bomPath = Join-Path $repoRoot $bomScript
+    $bomBytes = [System.IO.File]::ReadAllBytes($bomPath)
+    if ($bomBytes.Length -lt 3 -or $bomBytes[0] -ne 0xEF -or $bomBytes[1] -ne 0xBB -or $bomBytes[2] -ne 0xBF) {
+        Fail "PowerShell script must be saved as UTF-8 with BOM for Windows PowerShell 5.1: $bomPath"
+    }
+}
+
 # 4. Validate the publish output before zipping: exe, icon, NAudio, self-contained runtime, scripts and
 #    the MIT notices/documentation.
 function Assert-PublishFile {
