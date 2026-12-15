@@ -274,7 +274,7 @@ git commit -m "feat: add persisted settings and per-device volume store"
 - Produces: `IRegistryStore { object? GetValue(string subKey,string name); void SetValue(string subKey,string name,object value); void DeleteValue(string subKey,string name); }`；`RegistryStore`；`StartupManager(IRegistryStore registry, string expectedCommand)`，常量 `RunKeyPath`、`ApprovedKeyPath`、`ValueName="BTAudioBridge"`，方法 `bool IsEnabled()`、`bool Reconcile(bool desiredEnabled)`（返回实际生效状态，必要时修正 Run）、`bool SetEnabled(bool enabled)`（用户切换，写/删 Run 并清 StartupApproved）。
 - Consumes: `TestRunner`/`Assert`。
 
-- [ ] **Step 1: 写失败测试与假注册表**
+- [x] **Step 1: 写失败测试与假注册表**
 
 `FakeRegistryStore` 用 `Dictionary<(string SubKey,string Name), object>`；`GetValue` 找不到返回 null；`SetValue` 存值；`DeleteValue` 移除。测试：
 
@@ -353,21 +353,21 @@ t.Add("startup.set-enabled-clears-approved", () =>
 static byte[] Bytes(byte first) => new byte[] { first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter startup`
 Expected: 编译失败。
 
-- [ ] **Step 3: 实现 StartupManager/RegistryStore**
+- [x] **Step 3: 实现 StartupManager/RegistryStore**
 
 `RegistryStore` 用 `Registry.CurrentUser.OpenSubKey(..., writable:true) ?? CreateSubKey(...)`；写入 `string`（Run）或 `byte[]`（StartupApproved）；删除时 `throwOnMissingValue:false`；异常吞掉并返回空/失败（不抛到 UI）。`IsEnabled` = Run 值是非空字符串且 StartupApproved 不是 `byte[]{0x03,...}`（长度≥1 且首字节 0x03）。`Reconcile` 规则：只要 StartupApproved 是禁用→返回 false，且**不碰 Run**（无论 desired 是 true/false；避免和任务管理器的禁用状态打架）；否则 desired=true→确保 Run 等于 expected，返回 true；desired=false 且 Run 等于 expected→返回 true（实际被外部启用，交调用方同步设置）；desired=false 且 Run 缺失/不是 expected→删除 Run，返回 false。`SetEnabled(true)` 删除 StartupApproved 值并写 Run；`SetEnabled(false)` 删两者。命令比较用 `StringComparison.OrdinalIgnoreCase`。
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter startup`
 Expected: 7 个 `startup.*` 全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/BTAudioBridge.Core/Startup tests/BTAudioBridge.Tests
@@ -814,7 +814,7 @@ git commit -m "feat: add device row view model and auto-connect coordinator"
 
 `App.OnStartup`：
 1. 处理 `--exit`/单实例（如上）。
-2. `AppLog.Initialize(%APPDATA%\BTAudioBridge)`；读 settings（`new JsonSettingsStore(%APPDATA%\BTAudioBridge, AppLog.Write)`）；创建 `StartupManager(new RegistryStore(), "\"<Environment.ProcessPath>\" --minimized")`；`var effective = startup.Reconcile(settings.Current.StartWithWindows)`；若 effective != settings.Current.StartWithWindows，则写回并保存；记录实际自启状态。
+2. `AppLog.Initialize(%APPDATA%\BTAudioBridge)`；读 settings（`new JsonSettingsStore(%APPDATA%\BTAudioBridge, AppLog.Write)`）；创建 `StartupManager(new RegistryStore(AppLog.Write), "\"<Environment.ProcessPath>\" --minimized")`；`var effective = startup.Reconcile(settings.Current.StartWithWindows)`；若 effective != settings.Current.StartWithWindows，则写回并保存；记录实际自启状态。
 3. 创建 `AudioSinkService`、`DeviceVolumeService(new CoreAudioSessionSource())`、`DeviceCoordinator(..., new WpfDispatcher(Dispatcher), log: AppLog.Write)`；创建 MainWindow（占位）并隐藏（初始不 Show）；创建 TrayIcon；订阅 coordinator.PropertyChanged 更新托盘；`coordinator.Start()`。
 4. `--minimized` 不显示窗口；否则 `ShowSettings()`。窗口图标/标题；任务栏仅在显示时出现。
 5. 退出：`ExitApp()` 置 `_exiting=true`，`await coordinator.ShutdownAsync()`，`tray.Dispose()`，`window.AllowClose()`/Close，`settings.Save()`，`AppLog.Write`，释放 mutex/事件，`Shutdown()`。`OnExit` 兜底释放。`--exit` 助手等待 Mutex 释放（参考 BTAudioSink 的 `RequestRunningInstanceExit`；不启用 Mica 相关逻辑）。
