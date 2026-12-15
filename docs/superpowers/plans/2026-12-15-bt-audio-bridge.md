@@ -387,7 +387,7 @@ git commit -m "feat: manage startup registration with StartupApproved awareness"
 - Produces: `SessionIdentifierParser.TryGetCaptureEndpointGuid(string? sessionIdentifier, out Guid guid)`、`BuildCaptureEndpointId(Guid guid)`；`AudioDeviceMatcher.EndsWithDeviceId(string? connectedToDeviceId, string? sinkDeviceId)`。
 - Consumes: 真实 ID 常量，见下。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 `TestIds` 常量（从 2026-12-15 探针复制）：
 
@@ -441,22 +441,22 @@ t.Add("matcher.rejects-prefix-or-other-device", () =>
 });
 ```
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter parser && pwsh -NoProfile -File scripts/test.ps1 -Filter matcher`（或两次；脚本单次运行）
 
 Expected: 编译失败。
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 `SessionIdentifierParser`：找到最后一个 `"%b{"`；从该位置到字符串末尾必须恰好是 `%b{` + 36 字符 GUID + `}`；用 `Guid.TryParse`；拒绝 `Guid.Empty`；返回 guid。`BuildCaptureEndpointId` 返回 `"{0.0.1.00000000}.{" + guid.ToString("D") + "}"`（小写 D 格式）。`AudioDeviceMatcher.EndsWithDeviceId`：两者非空才比较，`connectedToDeviceId.EndsWith(sinkDeviceId, StringComparison.OrdinalIgnoreCase)`；不做 trim/模糊匹配。
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter parser`
 Expected: 3 个 `parser.*` PASS；再跑 `-Filter matcher`，2 个 `matcher.*` PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/BTAudioBridge.Core/Audio tests/BTAudioBridge.Tests
