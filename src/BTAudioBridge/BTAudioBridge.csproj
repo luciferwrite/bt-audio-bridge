@@ -12,9 +12,9 @@
     <RootNamespace>BTAudioBridge</RootNamespace>
     <AssemblyName>BTAudioBridge</AssemblyName>
 
-    <Version>1.0.0</Version>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.1.0</Version>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
+    <FileVersion>1.1.0.0</FileVersion>
     <Product>蓝牙声桥</Product>
     <AssemblyTitle>蓝牙声桥</AssemblyTitle>
     <Description>把 Windows 电脑变成蓝牙音频接收端，支持多台设备同时连接与逐设备音量</Description>

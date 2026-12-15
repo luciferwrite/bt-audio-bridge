@@ -55,11 +55,11 @@
 - 真实/假绑定均实现 `GainDb`；`CoreAudioSessionSource` 映射成功时把 capture endpoint 交给绑定。
 
 **Steps:**
-- [ ] **Step 1:** 写失败测试：`SettingsTests` 覆盖 `GetGain` 默认 0、`SetGain(8.3)`→8.5、`24.7`→24、`-1`→0、`NaN`→0、空 gains/旧 JSON 加载、`Normalize` 清洗；`AudioGain.Normalize` 边界；`DeviceVolumeServiceTests` 覆盖：应用音量+增益、读回 `AppliedGainDb`、只改增益触发重写、只改音量触发重写、目标不变不重写、增益写失败重试、会话重建重设、RemoveDevice 不再写；`Scripts/test.ps1 -Filter` 先失败。
-- [ ] **Step 2:** 实现 `AudioGain`、`AppSettings.Gains` 与归一化；测试通过。
-- [ ] **Step 3:** 实现 `DeviceAudioTarget`、`IAudioSessionBinding`/`CoreAudioSessionBinding`/`CoreAudioSessionSource` 端点增益；保留 `AudioProbe --list` 行为；用真实红米运行探针/或临时工具确认 `GainDb` 读回（+12 dB 已知可行），并确认绑定释放后无崩溃（可加 `--gain` 到 AudioProbe 或临时探针）。
-- [ ] **Step 4:** 实现 `DeviceVolumeService` 双目标应用、事件 `AppliedGainDb`、警告 Detail（`no matching loopback session yet; retrying` 语义不变）；更新 fakes；`DeviceVolumeServiceTests` 通过。
-- [ ] **Step 5:** 全量 `scripts/test.ps1`；提交 `feat: add per-device A2DP endpoint gain path`。
+- [x] **Step 1:** 写失败测试：`SettingsTests` 覆盖 `GetGain` 默认 0、`SetGain(8.3)`→8.5、`24.7`→24、`-1`→0、`NaN`→0、空 gains/旧 JSON 加载、`Normalize` 清洗；`AudioGain.Normalize` 边界；`DeviceVolumeServiceTests` 覆盖：应用音量+增益、读回 `AppliedGainDb`、只改增益触发重写、只改音量触发重写、目标不变不重写、增益写失败重试、会话重建重设、RemoveDevice 不再写；`Scripts/test.ps1 -Filter` 先失败。
+- [x] **Step 2:** 实现 `AudioGain`、`AppSettings.Gains` 与归一化；测试通过。
+- [x] **Step 3:** 实现 `DeviceAudioTarget`、`IAudioSessionBinding`/`CoreAudioSessionBinding`/`CoreAudioSessionSource` 端点增益；保留 `AudioProbe --list` 行为；用真实红米运行探针/或临时工具确认 `GainDb` 读回（+12 dB 已知可行），并确认绑定释放后无崩溃（可加 `--gain` 到 AudioProbe 或临时探针）。
+- [x] **Step 4:** 实现 `DeviceVolumeService` 双目标应用、事件 `AppliedGainDb`、警告 Detail（`no matching loopback session yet; retrying` 语义不变）；更新 fakes；`DeviceVolumeServiceTests` 通过。
+- [x] **Step 5:** 全量 `scripts/test.ps1`；提交 `feat: add per-device A2DP endpoint gain path`。
 
 **Owner notes:** 不要改协调器/UI/文档（后续任务）；不要改变 `DeviceVolumeService` “手动 Volume Mixer 修改不被覆盖”的既有规则；端点音量写失败时要记录并让下一轮重试，不要标记 Mapped。
 
@@ -82,9 +82,9 @@
 - `FakeDeviceVolumeService`: `Active` 保留 volume 映射；增加 `ActiveGains`（或 `ActiveTargets`）；实现 `SetDesiredGain`；测试断言音量/增益活跃集与已连接行一致。
 
 **Steps:**
-- [ ] **Step 1:** 写失败测试：`DeviceRowViewModel` 构造/`SetGainDb` clamp/round/通知；`SetGain` 断线保存、连接时立即 `SetDesiredGain`、越界/NaN 处理、保存 JSON 含 gains；启动加载旧/新 settings；活跃目标包含每行增益且只含已连接行；Mapped 日志/读回；警告文本与 `IsVolumeWarning`；重连后 gain 仍应用；全量既有测试更新。
-- [ ] **Step 2:** 改 Row/Coordinator/UiText/Fake；`-Filter coordinator`、`-Filter viewmodel`、全量测试通过。
-- [ ] **Step 3:** 提交 `feat: add per-device gain controls to coordinator and view model`。
+- [x] **Step 1:** 写失败测试：`DeviceRowViewModel` 构造/`SetGainDb` clamp/round/通知；`SetGain` 断线保存、连接时立即 `SetDesiredGain`、越界/NaN 处理、保存 JSON 含 gains；启动加载旧/新 settings；活跃目标包含每行增益且只含已连接行；Mapped 日志/读回；警告文本与 `IsVolumeWarning`；重连后 gain 仍应用；全量既有测试更新。
+- [x] **Step 2:** 改 Row/Coordinator/UiText/Fake；`-Filter coordinator`、`-Filter viewmodel`、全量测试通过。
+- [x] **Step 3:** 提交 `feat: add per-device gain controls to coordinator and view model`。
 
 **Owner notes:** 不改变手动断开/自动连接/全部断开/级联恢复/退出语义；不要重置端点增益（按设计）；`SetGain` 在 UI 线程调用，遵循现有 `_sync` 锁与日志模式。
 
@@ -105,10 +105,10 @@
 - 不改变 Task 9/10 handoff 构造/成员与窗口行为。
 
 **Steps:**
-- [ ] **Step 1:** 用 UIA 写失败检查（或先在现有构建上验证找不到增益输入），确认失败。
-- [ ] **Step 2:** 实现 XAML 与代码后置；构建 0 警告；`scripts/test.ps1` 全绿。
-- [ ] **Step 3:** 用低完整性构建运行 UIA：启动/两设备（若可用）/输入/提交/非法/边界/Tab/截图；`scripts/smoke.ps1` 通过；截图保存到 `docs/superpowers/verification/gain-*.png`。
-- [ ] **Step 4:** 提交 `feat: add manual dB gain input to settings window`。
+- [x] **Step 1:** 用 UIA 写失败检查（或先在现有构建上验证找不到增益输入），确认失败。
+- [x] **Step 2:** 实现 XAML 与代码后置；构建 0 警告；`scripts/test.ps1` 全绿。
+- [x] **Step 3:** 用低完整性构建运行 UIA：启动/两设备（若可用）/输入/提交/非法/边界/Tab/截图；`scripts/smoke.ps1` 通过；截图保存到 `docs/superpowers/verification/gain-*.png`。
+- [x] **Step 4:** 提交 `feat: add manual dB gain input to settings window`。
 
 **Owner notes:** 手动输入是必须项；不要用仅滑块替代。保持 600×560 与列表滚动；注意行高/长设备名；自动化找不到第二台设备时至少覆盖一台输入的边界与回退。
 
@@ -125,8 +125,8 @@
 - Publish: `dist/BTAudioBridge-1.1.0-win-x64.zip`、root copy、GitHub main + tag `v1.1.0`
 
 **Steps:**
-- [ ] **Step 1:** 真实设备验证（与用户）：安装/运行 1.1.0；系统主音量 40% 时输入 8.0/12.0 dB，确认明显变响且无破音；滑块仍可衰减；红米/OPPO 不同增益独立；断开/重连、退出/重启程序保留；手机音量键只改系统主音量；0 dB 恢复原行为；映射失败警告（可自然/人为触发）。
-- [ ] **Step 2:** 更新 README/验证报告/计划；版本 1.1.0；`scripts/test.ps1` 全绿；`scripts/publish.ps1` 生成 1.1.0 包；安装/重启托盘驻留回归。
+- [x] **Step 1:** 真实设备验证（与用户）：安装/运行 1.1.0；系统主音量 40% 时输入 8.0/12.0 dB，确认明显变响且无破音；滑块仍可衰减；红米增益在托盘退出/重启程序后保留并自动应用（日志读回 12 dB）；手机音量键只改系统主音量（spike）；0 dB 恢复原行为。**OPPO 1.1.0 增益真机未重测**（OPPO 在 21:00 已移除，用户本轮仅测红米）；双设备独立增益由单元测试覆盖；映射失败警告由强制构建与单测覆盖（自然失败未复现）。
+- [x] **Step 2:** 更新 README/验证报告/计划；版本 1.1.0；`scripts/test.ps1` 全绿；`scripts/publish.ps1` 生成 1.1.0 包；安装/重启托盘驻留回归。
 - [ ] **Step 3:** 全分支 review；合并 main；推送 main + tag `v1.1.0`；发布 zip（用户网页 Release 或 PAT）。
 - [ ] **Step 4:** 标记目标完成，最终交付。
 
