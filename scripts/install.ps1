@@ -31,16 +31,16 @@ param(
 #     explicit "off" or a system disable. The app then agrees with that state on first launch.
 #   * The installed app is started without --minimized so the settings window opens once; later
 #     logons use --minimized via the Run entry. It is launched through the Windows shell
-#     (Start-Process / ShellExecute), NOT as a child attached to this installer's console. A
-#     CreateProcess child can stay attached to the installer's console and be terminated when that
-#     console/window closes; the first normal-integrity run could not prove whether that happened
-#     (the low-integrity verification shell could not see the normal-integrity process, and app.log
-#     kept receiving connect/volume lines after the installer window closed). Shell-launched apps are
-#     detached from that console, so the tray app should keep running after Install.cmd's window
+#     (Start-Process / ShellExecute), NOT as a plain child process. A CreateProcess child may inherit
+#     the installer's handles/console/job-object context and be affected when that console/window
+#     closes; the first normal-integrity run could not prove whether that happened (the low-integrity
+#     verification shell could not see the normal-integrity process, and app.log kept receiving
+#     connect/volume lines after the installer window closed). ShellExecute launches through the shell
+#     without that inherited context, so the tray app should keep running after Install.cmd's window
 #     closes. Start-Process -PassThru still gives a PID for the immediate-exit check; a failed
 #     copy/shortcut/launch is reported clearly and exits non-zero. Normal-integrity launch/console-close
-#     persistence needs a user retest after reinstall (low-integrity sandboxes cannot run ShellExecute;
-#     see -NoLaunch below).
+#     persistence was confirmed by the user after reinstall (low-integrity sandboxes cannot run
+#     ShellExecute; see -NoLaunch below).
 #
 # Testing switches (not needed for normal use; see README "脚本测试开关"):
 #   -InstallDir <path>  install to another directory instead of %LOCALAPPDATA%\Programs\BTAudioBridge
@@ -525,12 +525,13 @@ function Start-InstalledApp {
     $process = $null
     try {
         # Launch through the Windows shell (Start-Process = ShellExecute; no redirected handles and no
-        # UseShellExecute=false). A CreateProcess child can stay attached to the installer's console
-        # and be terminated when that console/window closes; the first normal-integrity run could not
-        # prove whether that happened (low-integrity process visibility was limited; app.log kept
-        # receiving connect/volume lines after the installer window closed). ShellExecute detaches it
-        # from the installer console, so closing Install.cmd's window should leave the tray app
-        # running. -PassThru still returns a process object for the PID and the immediate-exit check.
+        # UseShellExecute=false). A CreateProcess child may inherit the installer's handles/console/
+        # job-object context and be affected when that console/window closes; the first normal-integrity
+        # run could not prove whether that happened (low-integrity process visibility was limited;
+        # app.log kept receiving connect/volume lines after the installer window closed). ShellExecute
+        # launches through the shell without that inherited context, so closing Install.cmd's window
+        # should leave the tray app running. -PassThru still returns a process object for the PID and
+        # the immediate-exit check.
         $process = Start-Process -FilePath $ExePath -WorkingDirectory $WorkingDirectory -PassThru -ErrorAction Stop
         if ($null -eq $process) {
             return [pscustomobject]@{ Ok = $false; Pid = $null; Error = 'Start-Process 未返回进程对象，无法确认应用已启动' }

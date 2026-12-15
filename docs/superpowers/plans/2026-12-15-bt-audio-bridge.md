@@ -969,7 +969,7 @@ git commit -m "feat: add packaging, install/uninstall scripts and project docs"
 
 确认红米仍配对；用户实际提供 **OPPO Reno3 5G（ColorOS 12.1）** 替代原计划的小米 13（20:25 在 Windows 配对成功），并在两台手机上确认允许媒体音频。
 
-- [ ] **Step 2: 红米单设备验证**
+- [x] **Step 2: 红米单设备验证**
 
 安装最新包并启动；按 spec §9.3 执行：
 1. 托盘/窗口/关闭到托盘/`--minimized`/单实例。
@@ -988,15 +988,15 @@ git commit -m "feat: add packaging, install/uninstall scripts and project docs"
 
 连接红米 + OPPO Reno3 5G 两台；日志确认两条回环会话分别映射；用户确认独立音量互不影响、稳定同时播放 60 秒清晰、全部断开与重启程序后两台自动恢复。断开一台时 Windows 级联会关闭另一台（另一台手机暂停，重连后需手动续播）；按“如实记录限制”处理，并在验证报告/README 记录（见 3.3 与已知限制 15）。
 
-- [ ] **Step 4: 真实重启验证**
+- [x] **Step 4: 真实重启验证**
 
 在应用运行/自动连接状态下重启 Windows（用户同意）；登录后确认：托盘自动出现、无窗口弹出、开机自启项已运行、红米/OPPO 自动连接恢复（可能需要手机解锁；记录）。验证 `Get-ItemProperty HKCU:\...\Run` 与 StartupApproved 状态。若重启后需要登录动作或手机确认，记录实际体验。
 
-- [ ] **Step 5: 问题修复与回归**
+- [x] **Step 5: 问题修复与回归**
 
 任何失败：先用 `systematic-debugging` 思路定位（日志/实际状态/最小复现），修复后重跑对应自动化测试和受影响真机项；不掩盖失败。修复需提交并记录。全量运行 `pwsh -NoProfile -File scripts/test.ps1`；重新构建/安装最终版本。
 
-- [ ] **Step 6: 写验证报告并提交**
+- [x] **Step 6: 写验证报告并提交**
 
 报告包含：环境（Windows/蓝牙/手机版本）、构建/测试命令与结果、逐项验收表（pass/fail/limitation）、关键日志/截图、多设备结果、重启结果、手机音量键结果、已知限制、未验证项、最终安装路径/zip/提交号。README 补最终结论与已知限制。提交：
 
