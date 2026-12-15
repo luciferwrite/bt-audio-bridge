@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using BTAudioBridge.Core.Audio;
+using BTAudioBridge.Core.Devices;
+using BTAudioBridge.Core.Logging;
 using NAudio.CoreAudioApi;
 using Windows.Devices.Enumeration;
 using Windows.Media.Audio;
@@ -11,18 +14,25 @@ using Windows.Media.Audio;
 namespace BTAudioBridge.AudioProbe;
 
 /// <summary>
-/// Development hardware probe for the A2DP loopback session mapping. <c>--list</c> prints the A2DP sink
-/// devices, every active render endpoint and session, the parsed capture endpoint/topology and the
-/// mapped requested device. <c>--set-volume &lt;substr&gt; &lt;percent&gt;</c> exercises the real
-/// <see cref="CoreAudioSessionSource"/> end to end: read the initial session volume, apply the target,
-/// wait, read back, restore and read back again. The probe never opens an A2DP connection, so it does not
-/// change Bluetooth/A2DP state; the only system change it makes is the session volume it restores.
+/// Development hardware probe for the A2DP loopback session mapping and receive service. <c>--list</c>
+/// prints the A2DP sink devices, every active render endpoint and session, the parsed capture
+/// endpoint/topology and the mapped requested device. <c>--set-volume &lt;substr&gt; &lt;percent&gt;</c>
+/// exercises the real <see cref="CoreAudioSessionSource"/> end to end: read the initial session volume,
+/// apply the target, wait, read back, restore and read back again. Both of those modes leave
+/// Bluetooth/A2DP state untouched; the only system change <c>--set-volume</c> makes is the session volume
+/// it restores. <c>--open &lt;substr&gt; --seconds N</c> exercises <see cref="AudioSinkService"/> for real:
+/// it enumerates paired A2DP sink devices, opens the matching device's receive connection, reports
+/// <see cref="AudioSinkService.IsOpened"/>, holds it for N seconds and disconnects. It deliberately changes
+/// Bluetooth/A2DP state and is only run with a phone nearby.
 /// </summary>
 internal static class Program
 {
     private const float VolumeTolerance = 0.01f;
     private const int ReadbackDelayMs = 200;
     private const int RestoreDelayMs = 100;
+    private const int EnumerationTimeoutMs = 5000;
+    private const int OpenedConfirmAttempts = 10;
+    private const int OpenedConfirmDelayMs = 200;
 
     private static async Task<int> Main(string[] args)
     {
@@ -46,6 +56,8 @@ internal static class Program
                     return await RunListAsync();
                 case "--set-volume":
                     return await RunSetVolumeAsync(args);
+                case "--open":
+                    return await RunOpenAsync(args);
                 default:
                     Console.Error.WriteLine($"ERROR: unknown command '{args[0]}'.");
                     PrintUsage();
@@ -182,6 +194,173 @@ internal static class Program
 
         Console.WriteLine("result=OK");
         return 0;
+    }
+
+    /// <summary>
+    /// Opens a real A2DP receive connection for a single device. Nothing is faked: the exit code is 0 only
+    /// when exactly one device matched, <c>ConnectAsync</c> succeeded, <c>IsOpened</c> was observed and the
+    /// disconnect reported success. The app log is printed at the end so a failed open can be diagnosed.
+    /// </summary>
+    private static async Task<int> RunOpenAsync(string[] args)
+    {
+        if (args.Length != 4
+            || !string.Equals(args[2], "--seconds", StringComparison.Ordinal)
+            || !TryParseSeconds(args[3], out var seconds))
+        {
+            Console.Error.WriteLine("ERROR: --open expects <device-name-substring> --seconds <N> (0-3600).");
+            PrintUsage();
+            return 2;
+        }
+
+        var query = args[1];
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            Console.Error.WriteLine("ERROR: --open requires a non-empty device name substring.");
+            return 2;
+        }
+
+        // A unique folder per run keeps probe logs separate from the app log in %APPDATA%.
+        var logFolder = Path.Combine(
+            Path.GetTempPath(),
+            "BTAudioBridge.AudioProbe-" + Guid.NewGuid().ToString("N"));
+        AppLog.Initialize(logFolder);
+
+        Console.WriteLine($"AudioProbe --open \"{query}\" --seconds {seconds}");
+        Console.WriteLine($"app-log={AppLog.FilePath}");
+
+        using var service = new AudioSinkService();
+        var found = new List<A2dpDevice>();
+        var foundGate = new object();
+        var enumerationDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        service.DeviceFound += (id, name) =>
+        {
+            lock (foundGate)
+            {
+                found.Add(new A2dpDevice(id, name, true));
+            }
+            Console.WriteLine($"event: found name=\"{name}\" id=\"{id}\"");
+        };
+        service.DeviceLost += id => Console.WriteLine($"event: lost id=\"{id}\"");
+        service.ConnectionChanged += change => Console.WriteLine(
+            $"event: connection id=\"{change.DeviceId}\" connected={change.IsConnected} status={change.Status} detail=\"{change.Detail ?? string.Empty}\"");
+        service.EnumerationCompleted += () =>
+        {
+            Console.WriteLine("event: enumeration-completed");
+            enumerationDone.TrySetResult(true);
+        };
+
+        service.Start();
+        var completed = await Task.WhenAny(enumerationDone.Task, Task.Delay(EnumerationTimeoutMs)) == enumerationDone.Task;
+        Console.WriteLine(completed ? "enumeration=completed" : "enumeration=timeout (5s)");
+
+        List<A2dpDevice> enumerated;
+        lock (foundGate)
+        {
+            enumerated = new List<A2dpDevice>(found);
+        }
+
+        Console.WriteLine($"a2dp-count={enumerated.Count}");
+        for (var i = 0; i < enumerated.Count; i++)
+        {
+            Console.WriteLine($"A2DP[{i}]: name=\"{enumerated[i].Name}\" id=\"{enumerated[i].Id}\"");
+        }
+
+        var matches = new List<A2dpDevice>();
+        foreach (var device in enumerated)
+        {
+            if (device.Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                matches.Add(device);
+            }
+        }
+
+        Console.WriteLine($"a2dp-matches={matches.Count}");
+        for (var i = 0; i < matches.Count; i++)
+        {
+            Console.WriteLine($"match[{i}]: name=\"{matches[i].Name}\" id=\"{matches[i].Id}\"");
+        }
+
+        if (matches.Count == 0)
+        {
+            Console.Error.WriteLine($"ERROR: no A2DP device name contains \"{query}\". Enumerated devices: {DescribeDevices(enumerated)}");
+            PrintAppLog();
+            return 1;
+        }
+
+        if (matches.Count > 1)
+        {
+            Console.Error.WriteLine($"ERROR: \"{query}\" matches {matches.Count} A2DP devices; use a more specific substring.");
+            PrintAppLog();
+            return 1;
+        }
+
+        var target = matches[0];
+
+        // Best effort only: the link state helps explain a failed open, but ConnectAsync is still attempted
+        // because the phone may be woken by the open request itself.
+        string link;
+        try
+        {
+            link = (await service.QueryLinkAsync(target.Id)).ToString();
+        }
+        catch (Exception ex)
+        {
+            link = "error(" + Describe(ex) + ")";
+        }
+        Console.WriteLine($"link={link}");
+
+        var connected = await service.ConnectAsync(target.Id);
+        var opened = connected && service.IsOpened(target.Id);
+        for (var attempt = 0; connected && !opened && attempt < OpenedConfirmAttempts; attempt++)
+        {
+            await Task.Delay(OpenedConfirmDelayMs);
+            opened = service.IsOpened(target.Id);
+        }
+        Console.WriteLine($"connect={connected}");
+        Console.WriteLine($"IsOpened={opened}");
+
+        if (seconds > 0)
+        {
+            Console.WriteLine($"holding {seconds}s ...");
+            await Task.Delay(TimeSpan.FromSeconds(seconds));
+        }
+
+        var disconnected = service.Disconnect(target.Id, out var detail);
+        var stillOpened = service.IsOpened(target.Id);
+        Console.WriteLine($"disconnect={disconnected}");
+        Console.WriteLine($"disconnect-detail={detail}");
+        Console.WriteLine($"IsOpenedAfterDisconnect={stillOpened}");
+
+        var ok = connected && opened && disconnected;
+        Console.WriteLine(ok ? "result=OK" : "result=FAILED");
+        PrintAppLog();
+        return ok ? 0 : 1;
+    }
+
+    private static void PrintAppLog()
+    {
+        try
+        {
+            var path = AppLog.FilePath;
+            Console.WriteLine("=== app log ===");
+            Console.WriteLine($"path={path}");
+            if (!File.Exists(path))
+            {
+                Console.WriteLine("(no log file)");
+                return;
+            }
+
+            var lines = File.ReadAllLines(path);
+            for (var i = 0; i < lines.Length; i++)
+            {
+                Console.WriteLine(lines[i]);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"app-log read failed: {Describe(ex)}");
+        }
     }
 
     private static void ApplyAndRestore(IAudioSessionBinding binding, float targetVolume, int index, ref bool failed)
@@ -426,6 +605,20 @@ internal static class Program
         return true;
     }
 
+    private static bool TryParseSeconds(string text, out int seconds)
+    {
+        seconds = 0;
+        if (!int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
+            || value < 0
+            || value > 3600)
+        {
+            return false;
+        }
+
+        seconds = value;
+        return true;
+    }
+
     private static string FindA2dpName(IReadOnlyList<A2dpDevice> devices, string deviceId)
     {
         foreach (var device in devices)
@@ -525,6 +718,12 @@ internal static class Program
         Console.Error.WriteLine("      bind its loopback session(s), read the initial volume, apply the target percent,");
         Console.Error.WriteLine("      wait 200 ms and read back, restore the initial volume and read back again.");
         Console.Error.WriteLine("      Exits non-zero if no unique device/session is found or apply/readback/restore fails.");
+        Console.Error.WriteLine("  AudioProbe --open <device-name-substring> --seconds <N>");
+        Console.Error.WriteLine("      Initialize AppLog in a temp folder, create AudioSinkService, enumerate paired A2DP");
+        Console.Error.WriteLine("      sink devices for up to 5 s, pick the single device whose name contains the substring,");
+        Console.Error.WriteLine("      open its A2DP receive connection, print IsOpened, hold it for N seconds (0-3600) and");
+        Console.Error.WriteLine("      disconnect. Prints the probe app log at the end. Exits non-zero unless one device");
+        Console.Error.WriteLine("      matched, the connection opened, IsOpened was observed and the disconnect succeeded.");
     }
 
     private sealed record A2dpDevice(string Id, string Name, bool IsEnabled);

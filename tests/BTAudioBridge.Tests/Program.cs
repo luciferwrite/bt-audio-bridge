@@ -18,6 +18,7 @@ internal static class Program
         SessionIdentifierParserTests.Register(runner);
         AudioDeviceMatcherTests.Register(runner);
         DeviceVolumeServiceTests.Register(runner);
+        LoggingTests.Register(runner);
         return await runner.RunAsync(args.FirstOrDefault(a => !a.StartsWith("--")));
     }
 }
