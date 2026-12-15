@@ -57,6 +57,13 @@ public static class UiText
     /// </summary>
     public const string AutoRetryBluetoothNotConnectedDetail = "等待手机蓝牙连接 · 将自动重试";
 
+    /// <summary>
+    /// Row warning shown while the desired loopback volume and/or A2DP endpoint gain are not in effect
+    /// yet (no matching loopback session or the mapped session could not be applied). The worker keeps
+    /// retrying; the warning clears when the device maps successfully.
+    /// </summary>
+    public const string VolumeWarning = "音量/增益暂未生效，正在重试";
+
     /// <summary>Primary action text: connect.</summary>
     public const string ActionConnect = "连接";
 

@@ -22,7 +22,8 @@ public interface IDeviceVolumeService : IDisposable
     /// Raised synchronously on the worker thread when a device's mapping state changes: when the
     /// desired volume and gain are applied (including a re-apply after a session change), when an active
     /// device first has no matching session, and once when it has stayed unmapped for
-    /// <see cref="DeviceVolumeOptions.UnmappedWarningDelay"/>. Subscribers must not block and must
+    /// <see cref="DeviceVolumeOptions.UnmappedWarningDelay"/> or when a matching loopback session exists
+    /// but applying the volume/gain failed or was incomplete. Subscribers must not block and must
     /// marshal to their own thread if needed.
     /// </summary>
     event Action<DeviceVolumeEvent>? Changed;
@@ -35,19 +36,13 @@ public interface IDeviceVolumeService : IDisposable
 
     /// <summary>
     /// Replaces the set of active devices and their desired audio targets. Devices that are no longer in
-    /// the set have their cached mapping and unmapped timer cleared and are never touched. A device that
-    /// stays active keeps its cached mapping, so unchanged targets are not re-applied. Volumes are
-    /// normalized like <c>AppSettings</c>: NaN/infinity become 1.0 and finite values clamp to 0..1. Gains
-    /// are normalized like <c>AppSettings</c>: NaN/infinity become 0 dB, finite values clamp to 0..24 dB
-    /// and round to the nearest 0.5 dB.
+    /// the set have their cached mapping, unmapped timer and apply-failure warning state cleared and are
+    /// never touched. A device that stays active keeps its cached mapping, so unchanged targets are not
+    /// re-applied. Volumes are normalized like <c>AppSettings</c>: NaN/infinity become 1.0 and finite
+    /// values clamp to 0..1. Gains are normalized like <c>AppSettings</c>: NaN/infinity become 0 dB,
+    /// finite values clamp to 0..24 dB and round to the nearest 0.5 dB.
     /// </summary>
     void SetActiveDevices(IReadOnlyDictionary<string, DeviceAudioTarget> targets);
-
-    /// <summary>
-    /// Replaces the set of active devices and their desired loopback volumes, using 0 dB as the desired
-    /// gain for every device. Kept for callers that do not supply gains yet; prefer the target overload.
-    /// </summary>
-    void SetActiveDevices(IReadOnlyDictionary<string, float> desiredVolumes);
 
     /// <summary>
     /// Updates the desired volume of a device that is currently active. Devices outside the active set
@@ -66,8 +61,9 @@ public interface IDeviceVolumeService : IDisposable
     void SetDesiredGain(string deviceId, float gainDb);
 
     /// <summary>
-    /// Removes a device from the active set and clears its cached mapping and unmapped timer without
-    /// emitting an event. The worker stops touching that device's sessions.
+    /// Removes a device from the active set and clears its cached mapping, unmapped timer and
+    /// apply-failure warning state without emitting an event. The worker stops touching that device's
+    /// sessions.
     /// </summary>
     void RemoveDevice(string deviceId);
 }
@@ -75,15 +71,18 @@ public interface IDeviceVolumeService : IDisposable
 /// <summary>
 /// Background per-device audio scheduler. A dedicated worker thread snapshots the active devices, calls
 /// <see cref="IAudioSessionSource.Bind"/> for exactly those devices, applies each desired gain and then
-/// each desired session volume to every matching binding, reads the first accepting binding back, and
-/// disposes every binding at the end of the round. State mutations only take a short lock and signal an
-/// <see cref="AutoResetEvent"/>; the worker never holds that lock while calling into the session source or
-/// while raising events.
+/// each desired session volume to every matching binding (a failed gain write does not skip the volume
+/// write and vice versa), reads the accepting binding back, and disposes every binding at the end of the
+/// round. The device is marked mapped only when both values were accepted; otherwise an apply-failure
+/// warning is raised once per continuous failure and the next scan retries. State mutations only take a
+/// short lock and signal an <see cref="AutoResetEvent"/>; the worker never holds that lock while calling
+/// into the session source or while raising events.
 /// </summary>
 public sealed class DeviceVolumeService : IDeviceVolumeService
 {
     private const float VolumeEpsilon = 0.001f;
     private const float GainEpsilon = 0.01f;
+    private const string ApplyFailedDetail = "loopback session mapped but volume/gain apply failed; retrying";
 
     private readonly object _gate = new();
     private readonly object _shutdownSync = new();
@@ -95,6 +94,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
     private readonly Dictionary<string, DeviceAudioTarget> _active = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AppliedState> _applied = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UnmappedState> _unmapped = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _applyWarningEmitted = new(StringComparer.Ordinal);
 
     private Thread? _worker;
     private bool _started;
@@ -162,24 +162,6 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
             };
             _worker.Start();
         }
-    }
-
-    /// <inheritdoc />
-    public void SetActiveDevices(IReadOnlyDictionary<string, float> desiredVolumes)
-    {
-        ArgumentNullException.ThrowIfNull(desiredVolumes);
-        var targets = new Dictionary<string, DeviceAudioTarget>(StringComparer.Ordinal);
-        foreach (var pair in desiredVolumes)
-        {
-            if (string.IsNullOrWhiteSpace(pair.Key))
-            {
-                continue;
-            }
-
-            targets[pair.Key] = new DeviceAudioTarget(pair.Value, 0f);
-        }
-
-        SetActiveDevices(targets);
     }
 
     /// <inheritdoc />
@@ -267,6 +249,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
             _active.Remove(deviceId);
             _applied.Remove(deviceId);
             _unmapped.Remove(deviceId);
+            _applyWarningEmitted.Remove(deviceId);
             _wake.Set();
         }
     }
@@ -458,6 +441,10 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
                 return; // Removed while this scan was in flight; do not touch its sessions.
             }
 
+            // A matching loopback session exists, so the "no matching loopback session" timer is no
+            // longer running; an apply failure must never start it.
+            _unmapped.Remove(deviceId);
+
             target = current;
             if (_applied.TryGetValue(deviceId, out var applied)
                 && string.Equals(applied.CombinedSessionKey, combinedKey, StringComparison.Ordinal)
@@ -466,15 +453,37 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
             {
                 // Same session set and same targets as last time: this is where a manual Volume Mixer
                 // change is preserved. Do not write, do not repeat the Mapped event.
-                _unmapped.Remove(deviceId);
                 return;
             }
         }
 
-        var readback = ApplyToBindings(deviceId, matching, target);
-        if (!readback.HasValue)
+        var outcome = ApplyToBindings(deviceId, matching, target);
+        if (!outcome.Succeeded)
         {
-            // Nothing accepted both writes; leave the applied record untouched so the next scan retries.
+            var raiseWarning = false;
+            lock (_gate)
+            {
+                if (_stop || !_active.ContainsKey(deviceId))
+                {
+                    return; // Removed while the write was in flight; RemoveDevice already cleared the state.
+                }
+
+                // Invalidate the applied record so the next scan retries even when the target is later
+                // reverted to the previously applied value, and so only a later Mapped clears the warning.
+                _applied.Remove(deviceId);
+                _unmapped.Remove(deviceId);
+                raiseWarning = _applyWarningEmitted.Add(deviceId);
+            }
+
+            if (raiseWarning)
+            {
+                pending.Add(new DeviceVolumeEvent(
+                    deviceId,
+                    VolumeMapState.Warning,
+                    null,
+                    ApplyFailedDetail));
+            }
+
             return;
         }
 
@@ -487,14 +496,15 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
 
             _applied[deviceId] = new AppliedState(combinedKey, target.Volume, target.GainDb);
             _unmapped.Remove(deviceId);
+            _applyWarningEmitted.Remove(deviceId);
         }
 
         pending.Add(new DeviceVolumeEvent(
             deviceId,
             VolumeMapState.Mapped,
-            readback.Value.Volume,
+            outcome.ReadbackVolume,
             null,
-            readback.Value.GainDb));
+            outcome.ReadbackGainDb));
     }
 
     private void ProcessUnmapped(string deviceId, List<DeviceVolumeEvent> pending)
@@ -544,12 +554,13 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
         }
     }
 
-    private (float Volume, float GainDb)? ApplyToBindings(
+    private ApplyOutcome ApplyToBindings(
         string deviceId,
         List<IAudioSessionBinding> matching,
         DeviceAudioTarget target)
     {
-        IAudioSessionBinding? primary = null;
+        IAudioSessionBinding? volumePrimary = null;
+        IAudioSessionBinding? gainPrimary = null;
         foreach (var binding in matching)
         {
             if (binding is null)
@@ -557,44 +568,53 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
                 continue;
             }
 
+            // Gain and session volume are written independently: a failed gain write must not skip the
+            // volume write (and vice versa), so each target is tracked on its own. The endpoint gain is
+            // shared by all bindings of one device, so any accepting binding proves the gain was written.
             try
             {
-                // Gain first: the endpoint gain is the riskier COM call, and a binding only counts as
-                // accepting the target when both writes succeed.
                 binding.GainDb = target.GainDb;
+                gainPrimary ??= binding;
             }
             catch (Exception ex)
             {
                 Log($"volume apply: gain write failed for device '{deviceId}': {ex.GetType().Name}: {ex.Message}");
-                continue;
             }
 
             try
             {
                 binding.Volume = target.Volume;
+                volumePrimary ??= binding;
             }
             catch (Exception ex)
             {
                 Log($"volume apply: write failed for device '{deviceId}': {ex.GetType().Name}: {ex.Message}");
-                continue;
             }
-
-            primary ??= binding;
         }
 
-        if (primary is null)
+        if (volumePrimary is null || gainPrimary is null)
         {
-            Log($"volume apply: no binding accepted the write for device '{deviceId}'; retrying next scan");
-            return null;
+            Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "volume apply: incomplete apply for device '{0}' (volume accepted: {1}, gain accepted: {2}); retrying next scan",
+                deviceId,
+                volumePrimary is not null ? "yes" : "no",
+                gainPrimary is not null ? "yes" : "no"));
+            return new ApplyOutcome(
+                VolumeAccepted: volumePrimary is not null,
+                GainAccepted: gainPrimary is not null,
+                ReadbackVolume: 0f,
+                ReadbackGainDb: 0f);
         }
 
         float readbackVolume;
         try
         {
-            // Read back the first accepting session as the values actually in effect. A readback failure
-            // is logged and falls back to the target that was written (marking the device mapped so the
-            // scheduler does not repeatedly overwrite a session that may simply be unreadable).
-            readbackVolume = primary.Volume;
+            // Read back the first binding that accepted each value as the values actually in effect. A
+            // readback failure is logged and falls back to the target that was written (marking the
+            // device mapped so the scheduler does not repeatedly overwrite an endpoint that may simply
+            // be unreadable).
+            readbackVolume = volumePrimary.Volume;
         }
         catch (Exception ex)
         {
@@ -605,7 +625,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
         float readbackGain;
         try
         {
-            readbackGain = primary.GainDb;
+            readbackGain = gainPrimary.GainDb;
         }
         catch (Exception ex)
         {
@@ -622,7 +642,11 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
             readbackVolume,
             readbackGain));
 
-        return (readbackVolume, readbackGain);
+        return new ApplyOutcome(
+            VolumeAccepted: true,
+            GainAccepted: true,
+            ReadbackVolume: readbackVolume,
+            ReadbackGainDb: readbackGain);
     }
 
     private void Dispatch(List<DeviceVolumeEvent> pending)
@@ -748,6 +772,14 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
                 _unmapped.Remove(deviceId);
             }
         }
+
+        if (_applyWarningEmitted.Count > 0)
+        {
+            foreach (var deviceId in _applyWarningEmitted.Where(id => !_active.ContainsKey(id)).ToArray())
+            {
+                _applyWarningEmitted.Remove(deviceId);
+            }
+        }
     }
 
     private static float NormalizeVolume(float volume)
@@ -790,4 +822,13 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
     private sealed record AppliedState(string CombinedSessionKey, float TargetVolume, float TargetGain);
 
     private sealed record UnmappedState(long StartedAt, bool Warned);
+
+    private readonly record struct ApplyOutcome(
+        bool VolumeAccepted,
+        bool GainAccepted,
+        float ReadbackVolume,
+        float ReadbackGainDb)
+    {
+        public bool Succeeded => VolumeAccepted && GainAccepted;
+    }
 }

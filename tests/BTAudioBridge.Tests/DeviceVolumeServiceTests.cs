@@ -28,7 +28,7 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 0f) });
             await WaitUntilAsync(() => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f, label: "desired volume applied");
             await WaitUntilAsync(
                 () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
@@ -44,7 +44,7 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 0f) });
             await WaitUntilAsync(() => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f, label: "desired volume applied");
             await WaitUntilAsync(
                 () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
@@ -72,7 +72,7 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 0f) });
 
             await WaitUntilAsync(
                 () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Unmapped),
@@ -113,7 +113,7 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 0f) });
             await WaitUntilAsync(() => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f, label: "initial volume applied");
             await WaitUntilAsync(
                 () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 1,
@@ -141,7 +141,11 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["a"] = 0.2f, ["b"] = 0.7f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget>
+            {
+                ["a"] = new(0.2f, 0f),
+                ["b"] = new(0.7f, 0f),
+            });
 
             await WaitUntilAsync(
                 () => Math.Abs(src.Volume("a") - 0.2f) < 0.001f && Math.Abs(src.Volume("b") - 0.7f) < 0.001f,
@@ -181,7 +185,7 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0f, 0f) });
 
             await WaitUntilAsync(() => Math.Abs(src.Volume("dev")) < 0.001f, label: "zero volume applied");
             await WaitUntilAsync(
@@ -210,7 +214,7 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 0f) });
             await WaitUntilAsync(() => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f, label: "initial volume applied");
             await WaitUntilAsync(
                 () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 1,
@@ -239,7 +243,7 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f });
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 0f) });
             await WaitUntilAsync(() => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f, label: "initial volume applied");
             await WaitUntilAsync(
                 () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
@@ -423,13 +427,30 @@ public static class DeviceVolumeServiceTests
                 {
                     lock (logs)
                     {
-                        return logs.Count(m => m.Contains("gain write failed", StringComparison.Ordinal)) >= 2;
+                        return logs.Count(m => m.Contains("gain write failed", StringComparison.Ordinal)) >= 3;
                     }
                 },
-                label: "at least two failed gain write attempts");
-            Assert.Near(1.0f, src.Volume("dev"), 0.001f); // gain failed first, so volume was not partially applied
+                label: "at least three failed gain write attempts");
+
+            // A gain write failure must not skip the independent session-volume write.
+            Assert.Near(0.25f, src.Volume("dev"), 0.001f);
             Assert.Near(0f, src.Gain("dev"), 0.01f);
-            Assert.Equal(0, events.Count); // no Mapped, and no Unmapped/Warning because the session exists
+
+            // A matching session exists, so the failure is reported once as an apply-failure warning
+            // (never as Unmapped and never with the "no matching loopback session" timer).
+            var warnings = events.Where(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning).ToList();
+            Assert.Equal(1, warnings.Count, "exactly one deduplicated apply-failure warning");
+            Assert.Null(warnings[0].AppliedVolume);
+            Assert.Null(warnings[0].AppliedGainDb);
+            Assert.Contains("loopback session mapped but volume/gain apply failed; retrying", warnings[0].Detail);
+            Assert.False(events.Any(e => e.State == VolumeMapState.Unmapped), "no Unmapped event while the session exists");
+            Assert.False(events.Any(e => e.State == VolumeMapState.Mapped), "no Mapped event while gain is not applied");
+
+            // Longer than UnmappedWarningDelay: the unmapped timer must not have been started.
+            await Task.Delay(90);
+            Assert.Equal(1, events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning));
+            Assert.False(events.Any(e => e.Detail is string detail
+                && detail.Contains("no matching loopback session", StringComparison.Ordinal)));
 
             src.FailGainWrites("dev", fail: false);
             await WaitUntilAsync(
@@ -440,7 +461,118 @@ public static class DeviceVolumeServiceTests
                     && e.AppliedVolume is float volume && Math.Abs(volume - 0.25f) < 0.001f
                     && e.AppliedGainDb is float gain && Math.Abs(gain - 8.5f) < 0.01f),
                 label: "Mapped event after the retry succeeded");
-            Assert.False(events.Any(e => e.State != VolumeMapState.Mapped), "only Mapped events are expected");
+            Assert.Equal(1, events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning));
+
+            // Mapped clears the dedupe: a later failure while a mapped session exists warns again.
+            src.FailGainWrites("dev");
+            svc.SetDesiredGain("dev", 12f);
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning) == 2,
+                label: "a new apply failure after Mapped warns again");
+            Assert.Near(0.25f, src.Volume("dev"), 0.001f); // the independent volume write still targets 0.25
+            Assert.Near(8.5f, src.Gain("dev"), 0.01f); // the failed write leaves the previous gain in place
+
+            src.FailGainWrites("dev", fail: false);
+            await WaitUntilAsync(
+                () => Math.Abs(src.Gain("dev") - 12f) < 0.01f,
+                label: "new gain applied after the second recovery");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 2,
+                label: "second Mapped event after the second recovery");
+            Assert.Equal(2, events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning));
+        });
+
+        t.Add("volume.volume-write-failure-still-applies-gain", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            src.FailVolumeWrites("dev");
+            var logs = new List<string>();
+            using var svc = new DeviceVolumeService(src, FastOptions, message =>
+            {
+                lock (logs)
+                {
+                    logs.Add(message);
+                }
+            });
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+
+            await WaitUntilAsync(
+                () =>
+                {
+                    lock (logs)
+                    {
+                        return logs.Count(m => m.Contains("volume apply: write failed", StringComparison.Ordinal)) >= 2;
+                    }
+                },
+                label: "at least two failed session-volume write attempts");
+
+            // A session-volume write failure must not skip the independent endpoint-gain write.
+            Assert.Near(8.5f, src.Gain("dev"), 0.01f);
+            Assert.Near(1.0f, src.Volume("dev"), 0.001f); // the session volume write failed, so it is unchanged
+            var warnings = events.Where(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning).ToList();
+            Assert.Equal(1, warnings.Count, "exactly one deduplicated apply-failure warning");
+            Assert.Null(warnings[0].AppliedVolume);
+            Assert.Null(warnings[0].AppliedGainDb);
+            Assert.Contains("loopback session mapped but volume/gain apply failed; retrying", warnings[0].Detail);
+            Assert.False(events.Any(e => e.State == VolumeMapState.Mapped), "no Mapped event while volume is not applied");
+            Assert.False(events.Any(e => e.State == VolumeMapState.Unmapped), "no Unmapped event while the session exists");
+
+            src.FailVolumeWrites("dev", fail: false);
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "volume applied once its write succeeds");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped
+                    && e.AppliedVolume is float volume && Math.Abs(volume - 0.25f) < 0.001f
+                    && e.AppliedGainDb is float gain && Math.Abs(gain - 8.5f) < 0.01f),
+                label: "Mapped event after the volume write recovered");
+            Assert.Equal(1, events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning));
+        });
+
+        t.Add("volume.apply-failure-warning-resets-on-remove", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            src.FailGainWrites("dev");
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            var target = new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) };
+            svc.SetActiveDevices(target);
+
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning) == 1,
+                label: "first apply-failure warning");
+
+            // Removing the device drops its warning dedupe and stops all gain/volume writes.
+            svc.RemoveDevice("dev");
+            await Task.Delay(80);
+            Assert.Equal(1, events.Count); // removal emits nothing and no further attempts happen
+            Assert.Near(0f, src.Gain("dev"), 0.01f);
+            Assert.Near(0.25f, src.Volume("dev"), 0.001f);
+
+            // Re-adding starts a new failure episode: the deduplicated warning is emitted again.
+            svc.SetActiveDevices(target);
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning) == 2,
+                label: "warning emitted again after RemoveDevice");
+            Assert.False(events.Any(e => e.State == VolumeMapState.Mapped));
+
+            // Dropping the device from the active set clears the dedupe in the same way.
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget>());
+            await Task.Delay(80);
+            Assert.Equal(2, events.Count);
+            svc.SetActiveDevices(target);
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning) == 3,
+                label: "warning emitted again after being removed from the active set");
+            Assert.Near(0.25f, src.Volume("dev"), 0.001f);
+            Assert.False(events.Any(e => e.State == VolumeMapState.Mapped));
         });
 
         t.Add("volume.gain-applied-after-unmapped-recovery", async () =>
@@ -530,7 +662,7 @@ public static class DeviceVolumeServiceTests
             Assert.Near(3.0f, src.Gain("dev"), 0.01f); // no gain write after removal
         });
 
-        t.Add("volume.volume-only-overload-defaults-gain-to-zero", async () =>
+        t.Add("volume.target-zero-gain-resets-preexisting-endpoint", async () =>
         {
             var src = new FakeAudioSessionSource();
             src.Add("dev", "s1", 1.0f, gain: 12f); // a pre-existing endpoint gain
@@ -538,11 +670,12 @@ public static class DeviceVolumeServiceTests
             var events = new ConcurrentQueue<DeviceVolumeEvent>();
             svc.Changed += e => events.Enqueue(e);
             svc.Start();
-            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f }); // volume-only overload
+            // A 0 dB target is applied explicitly, resetting a pre-existing endpoint gain (default 0 dB behaviour).
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 0f) });
 
             await WaitUntilAsync(
                 () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev")) < 0.01f,
-                label: "volume applied and gain defaulted to 0 dB");
+                label: "volume applied and gain reset to 0 dB");
             await WaitUntilAsync(
                 () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
                 label: "Mapped event");

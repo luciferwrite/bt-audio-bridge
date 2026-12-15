@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using BTAudioBridge.Core.Audio;
 using BTAudioBridge.Core.Models;
 using BTAudioBridge.Core.Text;
 
@@ -7,9 +8,9 @@ namespace BTAudioBridge.Core.Devices;
 
 /// <summary>
 /// One row in the settings window: a device's connection status, auto-connect switch and desired
-/// volume. The view model has no callbacks into the coordinator; the UI binds one-way and its
-/// code-behind calls <see cref="DeviceCoordinator"/> commands. All property changes are made on the
-/// UI thread (the coordinator guarantees this), so no locking is needed here.
+/// loopback volume and A2DP endpoint gain. The view model has no callbacks into the coordinator; the UI
+/// binds one-way and its code-behind calls <see cref="DeviceCoordinator"/> commands. All property changes
+/// are made on the UI thread (the coordinator guarantees this), so no locking is needed here.
 /// </summary>
 public sealed class DeviceRowViewModel : INotifyPropertyChanged
 {
@@ -17,10 +18,14 @@ public sealed class DeviceRowViewModel : INotifyPropertyChanged
     private string? _detail;
     private bool _autoConnect;
     private int _volumePercent;
+    private double _gainDb;
     private bool _isVolumeWarning;
 
-    /// <summary>Creates a row. <paramref name="volumePercent"/> is clamped to 0..100.</summary>
-    public DeviceRowViewModel(string id, string name, bool autoConnect, int volumePercent)
+    /// <summary>
+    /// Creates a row. <paramref name="volumePercent"/> is clamped to 0..100 and
+    /// <paramref name="gainDb"/> is normalized through <see cref="AudioGain.Normalize"/>.
+    /// </summary>
+    public DeviceRowViewModel(string id, string name, bool autoConnect, int volumePercent, double gainDb = 0)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(id);
         ArgumentNullException.ThrowIfNull(name);
@@ -28,6 +33,7 @@ public sealed class DeviceRowViewModel : INotifyPropertyChanged
         Name = name;
         _autoConnect = autoConnect;
         _volumePercent = ClampPercent(volumePercent);
+        _gainDb = AudioGain.Normalize(gainDb);
     }
 
     /// <inheritdoc />
@@ -51,7 +57,13 @@ public sealed class DeviceRowViewModel : INotifyPropertyChanged
     /// <summary>Desired loopback volume in percent (0..100).</summary>
     public int VolumePercent => _volumePercent;
 
-    /// <summary>True while the volume service reports that no loopback session maps to this device.</summary>
+    /// <summary>Desired A2DP endpoint gain in dB (0..24, 0.5 dB steps).</summary>
+    public double GainDb => _gainDb;
+
+    /// <summary>
+    /// True while the volume service reports that the desired volume/gain are not in effect yet (no
+    /// matching loopback session, or the mapped session could not be applied yet).
+    /// </summary>
     public bool IsVolumeWarning => _isVolumeWarning;
 
     /// <summary>Localized status line. Uses <see cref="Detail"/> when present, otherwise the default for the status.</summary>
@@ -125,6 +137,22 @@ public sealed class DeviceRowViewModel : INotifyPropertyChanged
 
         _volumePercent = clamped;
         OnPropertyChanged(nameof(VolumePercent));
+    }
+
+    /// <summary>
+    /// Normalizes <paramref name="gainDb"/> through <see cref="AudioGain.Normalize"/> and updates the
+    /// row. Raises a notification only when the normalized value changes.
+    /// </summary>
+    public void SetGainDb(double gainDb)
+    {
+        var normalized = AudioGain.Normalize(gainDb);
+        if (_gainDb == normalized)
+        {
+            return;
+        }
+
+        _gainDb = normalized;
+        OnPropertyChanged(nameof(GainDb));
     }
 
     /// <summary>Sets the auto-connect switch value. Raises a notification only when the value changes.</summary>

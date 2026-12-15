@@ -120,6 +120,10 @@ public static class DeviceRowViewModelTests
             Assert.SequenceEqual(new[] { nameof(DeviceRowViewModel.IsVolumeWarning) }, changes);
 
             changes.Clear();
+            row.SetGainDb(8.3);
+            Assert.SequenceEqual(new[] { nameof(DeviceRowViewModel.GainDb) }, changes);
+
+            changes.Clear();
             row.SetVolumePercent(20);
             Assert.SequenceEqual(new[] { nameof(DeviceRowViewModel.VolumePercent) }, changes);
 
@@ -128,6 +132,7 @@ public static class DeviceRowViewModelTests
             row.SetVolumePercent(20);
             row.SetAutoConnect(false);
             row.SetVolumeWarning(true);
+            row.SetGainDb(8.5); // already normalized to 8.5 above
             Assert.Equal(0, changes.Count);
         });
 
@@ -162,6 +167,46 @@ public static class DeviceRowViewModelTests
             Assert.True(row.IsVolumeWarning);
             row.SetVolumeWarning(false);
             Assert.False(row.IsVolumeWarning);
+            Assert.Equal(0d, row.GainDb);
+        });
+
+        t.Add("viewmodel.gain", () =>
+        {
+            var row = new DeviceRowViewModel("id", "Phone", autoConnect: true, volumePercent: 60);
+            Assert.Equal(0d, row.GainDb);
+            var changes = new List<string?>();
+            row.PropertyChanged += (_, e) => changes.Add(e.PropertyName);
+
+            row.SetGainDb(7.3);
+            Assert.Equal(7.5d, row.GainDb);
+            Assert.SequenceEqual(new[] { nameof(DeviceRowViewModel.GainDb) }, changes);
+
+            // Re-setting the same normalized value raises no notification.
+            changes.Clear();
+            row.SetGainDb(7.5);
+            row.SetGainDb(7.6);
+            Assert.Equal(0, changes.Count, "no notification when the normalized gain is unchanged");
+            Assert.Equal(7.5d, row.GainDb);
+
+            row.SetGainDb(24.7);
+            Assert.Equal(24d, row.GainDb);
+            row.SetGainDb(-1);
+            Assert.Equal(0d, row.GainDb);
+            row.SetGainDb(double.NaN);
+            Assert.Equal(0d, row.GainDb);
+            row.SetGainDb(double.PositiveInfinity);
+            Assert.Equal(0d, row.GainDb);
+            row.SetGainDb(0.25); // midpoint rounds away from zero
+            Assert.Equal(0.5d, row.GainDb);
+            row.SetGainDb(24);
+            Assert.Equal(24d, row.GainDb);
+
+            // Constructor normalizes the initial gain; the default is 0 dB.
+            Assert.Equal(12.5d, new DeviceRowViewModel("id", "Phone", autoConnect: false, volumePercent: 50, gainDb: 12.5).GainDb);
+            Assert.Equal(8.5d, new DeviceRowViewModel("id", "Phone", autoConnect: false, volumePercent: 50, gainDb: 8.3).GainDb);
+            Assert.Equal(24d, new DeviceRowViewModel("id", "Phone", autoConnect: false, volumePercent: 50, gainDb: 99).GainDb);
+            Assert.Equal(0d, new DeviceRowViewModel("id", "Phone", autoConnect: false, volumePercent: 50, gainDb: -3).GainDb);
+            Assert.Equal(0d, new DeviceRowViewModel("id", "Phone", autoConnect: false, volumePercent: 50, gainDb: double.NaN).GainDb);
         });
     }
 }

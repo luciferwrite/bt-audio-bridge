@@ -2,11 +2,15 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using BTAudioBridge.Core.Audio;
 using BTAudioBridge.Core.Devices;
 using BTAudioBridge.Core.Models;
+using BTAudioBridge.Core.Settings;
+using BTAudioBridge.Core.Text;
 using BTAudioBridge.Tests.Fakes;
 using static BTAudioBridge.Tests.TestWait;
 
@@ -232,11 +236,32 @@ public static class DeviceCoordinatorTests
 
             h.Volume.RaiseWarning("redmi");
             await WaitUntilAsync(() => row.IsVolumeWarning, TimeSpan.FromSeconds(2), "warning flag set");
+            Assert.Equal("音量/增益暂未生效，正在重试", UiText.VolumeWarning);
+            Assert.True(
+                h.LogsSnapshot.Any(message => message.Contains(UiText.VolumeWarning, StringComparison.Ordinal)),
+                "warning log uses the generic UiText warning text");
             h.Volume.RaiseUnmapped("redmi");
             await Task.Delay(40);
             Assert.True(row.IsVolumeWarning, "Unmapped does not clear or set the warning flag");
-            h.Volume.RaiseMapped("redmi", 0.3f);
+
+            // The mapped-apply-failure warning arrives through the same Warning state and keeps the same
+            // generic row warning; only a later Mapped clears it.
+            h.Volume.RaiseWarning("redmi", "loopback session mapped but volume/gain apply failed; retrying");
+            await WaitUntilAsync(
+                () => h.LogsSnapshot.Any(message => message.Contains(
+                    "loopback session mapped but volume/gain apply failed",
+                    StringComparison.Ordinal)),
+                TimeSpan.FromSeconds(2),
+                "apply-failure warning logged");
+            Assert.True(row.IsVolumeWarning, "apply-failure warning keeps the row warning set");
+
+            h.Volume.RaiseMapped("redmi", 0.3f, 8.5f);
             await WaitUntilAsync(() => !row.IsVolumeWarning, TimeSpan.FromSeconds(2), "Mapped clears the warning flag");
+            await WaitUntilAsync(
+                () => h.LogsSnapshot.Any(message => message.Contains("音量/增益已映射", StringComparison.Ordinal)
+                    && message.Contains("8.5 dB", StringComparison.Ordinal)),
+                TimeSpan.FromSeconds(2),
+                "Mapped log includes the read-back gain");
 
             // Volume can be preset while disconnected and applies when the device connects again.
             await h.Coordinator.DisconnectAsync("redmi");
@@ -250,6 +275,261 @@ public static class DeviceCoordinatorTests
             await WaitForActiveAsync(h.Volume, "redmi");
             Assert.Near(0.45f, h.Volume.Active["redmi"], 0.001f);
             await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.gain-set-normalizes-updates-row-and-active", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilConnectedAsync(h.Coordinator, "redmi");
+            await WaitForActiveAsync(h.Volume, "redmi");
+            var row = h.Coordinator.Devices.Single();
+            Assert.Equal(0d, row.GainDb);
+            Assert.Near(0f, h.Volume.ActiveGains["redmi"], 0.01f);
+
+            var activeCallsBefore = h.Volume.SetActiveDevicesCalls;
+            var savesBefore = h.Settings.SaveCount;
+
+            h.Coordinator.SetGain("redmi", 8.3d);
+            Assert.Equal(8.5d, row.GainDb);
+            Assert.Equal(8.5d, h.Settings.Current.GetGain("redmi"));
+            Assert.Equal(8.5d, h.Settings.Current.Gains["redmi"]);
+            Assert.Near(8.5f, h.Volume.DesiredGains["redmi"], 0.01f);
+            Assert.Near(8.5f, h.Volume.ActiveGains["redmi"], 0.01f);
+            Assert.Near(1.0f, h.Volume.Active["redmi"], 0.001f); // gain change keeps the loopback volume
+            Assert.Equal(1, h.Volume.SetDesiredGainCalls);
+            Assert.Equal(activeCallsBefore, h.Volume.SetActiveDevicesCalls); // gain change only uses SetDesiredGain
+            Assert.Equal(savesBefore + 1, h.Settings.SaveCount); // settings saved on gain change
+            Assert.True(
+                h.LogsSnapshot.Any(message => message.Contains("设置增益", StringComparison.Ordinal)
+                    && message.Contains("8.5", StringComparison.Ordinal)),
+                "gain change logged");
+
+            // Invalid, out-of-range and off-step input is normalized before it reaches settings/row/service.
+            var cases = new (double Input, double Expected)[]
+            {
+                (24.7d, 24d),
+                (-1d, 0d),
+                (double.NaN, 0d),
+                (double.PositiveInfinity, 0d),
+                (7.3d, 7.5d),
+                (0.25d, 0.5d),
+                (12d, 12d),
+            };
+            foreach (var c in cases)
+            {
+                h.Coordinator.SetGain("redmi", c.Input);
+                Assert.Equal(c.Expected, row.GainDb, $"row gain for input {c.Input}");
+                Assert.Equal(c.Expected, h.Settings.Current.GetGain("redmi"), $"stored gain for input {c.Input}");
+                Assert.Near((float)c.Expected, h.Volume.ActiveGains["redmi"], 0.01f, $"active gain for input {c.Input}");
+                Assert.Near((float)c.Expected, h.Volume.DesiredGains["redmi"], 0.01f, $"desired gain for input {c.Input}");
+                Assert.Near(1.0f, h.Volume.Active["redmi"], 0.001f);
+            }
+
+            // Unknown devices are ignored: no setting, no save, no service call.
+            var savesBeforeUnknown = h.Settings.SaveCount;
+            var desiredCallsBeforeUnknown = h.Volume.SetDesiredGainCalls;
+            h.Coordinator.SetGain("unknown", 8.5d);
+            Assert.Equal(savesBeforeUnknown, h.Settings.SaveCount);
+            Assert.Equal(desiredCallsBeforeUnknown, h.Volume.SetDesiredGainCalls);
+            Assert.False(h.Settings.Current.Gains.ContainsKey("unknown"));
+            Assert.True(h.LogsSnapshot.Any(message => message.Contains("设置增益：未知设备", StringComparison.Ordinal)));
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.gain-disconnected-preset-applies-on-reconnect", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilConnectedAsync(h.Coordinator, "redmi");
+            await WaitForActiveAsync(h.Volume, "redmi");
+            var row = h.Coordinator.Devices.Single();
+            h.Coordinator.SetGain("redmi", 8.5d);
+
+            await h.Coordinator.DisconnectAsync("redmi");
+            Assert.False(h.Volume.Active.ContainsKey("redmi"));
+            Assert.False(h.Volume.ActiveGains.ContainsKey("redmi"));
+            var desiredCallsBefore = h.Volume.SetDesiredGainCalls;
+            var activeCallsBefore = h.Volume.SetActiveDevicesCalls;
+            var savesBefore = h.Settings.SaveCount;
+
+            // Editing the gain while disconnected only stores it and updates the row; the device must not
+            // become active or be pushed to the service.
+            h.Coordinator.SetGain("redmi", 12d);
+            Assert.Equal(12d, row.GainDb);
+            Assert.Equal(12d, h.Settings.Current.GetGain("redmi"));
+            Assert.Equal(savesBefore + 1, h.Settings.SaveCount);
+            Assert.Equal(desiredCallsBefore, h.Volume.SetDesiredGainCalls);
+            Assert.Equal(activeCallsBefore, h.Volume.SetActiveDevicesCalls);
+            Assert.False(h.Volume.Active.ContainsKey("redmi"));
+            Assert.False(h.Volume.ActiveGains.ContainsKey("redmi"));
+
+            // Reconnecting publishes the saved gain with the row's volume.
+            await h.Coordinator.ConnectAsync("redmi");
+            Assert.Equal(DeviceStatus.Connected, row.Status);
+            await WaitForActiveAsync(h.Volume, "redmi");
+            Assert.Near(12f, h.Volume.ActiveGains["redmi"], 0.01f);
+            Assert.Near(1.0f, h.Volume.Active["redmi"], 0.001f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.gain-two-devices-independent-and-reconnect", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilAsync(
+                () => h.Coordinator.Devices.Count == 2
+                    && h.Coordinator.Devices.All(r => r.Status == DeviceStatus.Connected),
+                TimeSpan.FromSeconds(3),
+                "both devices connected");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+
+            h.Coordinator.SetGain("a", 8.5d);
+            h.Coordinator.SetGain("b", 12d);
+            Assert.Near(8.5f, h.Volume.ActiveGains["a"], 0.01f);
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+
+            // Changing one device's gain must not touch the other device.
+            h.Coordinator.SetGain("a", 20.2d); // normalized to 20.0
+            Assert.Equal(20d, rowA.GainDb);
+            Assert.Equal(12d, rowB.GainDb);
+            Assert.Near(20f, h.Volume.ActiveGains["a"], 0.01f);
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+
+            // Disconnecting A removes only A from the active targets; B keeps its gain, A's preset is kept.
+            await h.Coordinator.DisconnectAsync("a");
+            Assert.False(h.Volume.Active.ContainsKey("a"));
+            Assert.False(h.Volume.ActiveGains.ContainsKey("a"));
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+            Assert.Equal(20d, h.Settings.Current.GetGain("a"));
+            Assert.Equal(12d, h.Settings.Current.GetGain("b"));
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+
+            // Reconnecting A applies its saved gain again and leaves B untouched.
+            await h.Coordinator.ConnectAsync("a");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            Assert.Near(20f, h.Volume.ActiveGains["a"], 0.01f);
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+
+            // A full reconnect (↻) of B re-applies its saved gain as well.
+            await h.Coordinator.ReconnectAsync("b");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+            Assert.Near(20f, h.Volume.ActiveGains["a"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+
+            await h.Coordinator.ShutdownAsync();
+            Assert.Equal(0, h.Volume.Active.Count);
+            Assert.Equal(0, h.Volume.ActiveGains.Count);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+        });
+
+        t.Add("coordinator.gain-loaded-from-settings-at-startup", async () =>
+        {
+            // Old settings (no gains entry): the row defaults to 0 dB and the active target carries 0 dB.
+            using (var h = TestHarness.Create(FastOptions))
+            {
+                Assert.Equal(0, h.Settings.Current.Gains.Count);
+                h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+                h.Coordinator.Start();
+                h.Audio.CompleteEnumeration();
+                await WaitUntilConnectedAsync(h.Coordinator, "redmi");
+                await WaitForActiveAsync(h.Volume, "redmi");
+                Assert.Equal(0d, h.Coordinator.Devices.Single().GainDb);
+                Assert.Near(0f, h.Volume.ActiveGains["redmi"], 0.01f);
+                AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+                await h.Coordinator.ShutdownAsync();
+            }
+
+            // New settings with a saved gain: the row shows it and the active target carries it on connect.
+            using (var h = TestHarness.Create(FastOptions))
+            {
+                h.Settings.Current.SetGain("redmi", 12.5d);
+                h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+                h.Coordinator.Start();
+                h.Audio.CompleteEnumeration();
+                await WaitUntilConnectedAsync(h.Coordinator, "redmi");
+                await WaitForActiveAsync(h.Volume, "redmi");
+                var row = h.Coordinator.Devices.Single();
+                Assert.Equal(12.5d, row.GainDb);
+                Assert.Near(12.5f, h.Volume.ActiveGains["redmi"], 0.01f);
+                Assert.Near(1.0f, h.Volume.Active["redmi"], 0.001f);
+                AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
+                await h.Coordinator.ShutdownAsync();
+            }
+        });
+
+        t.Add("coordinator.gain-persisted-json-and-restart", async () =>
+        {
+            using var dir = new TestTempDir();
+            var settingsPath = Path.Combine(dir.Path, JsonSettingsStore.FileName);
+
+            // Legacy settings.json without a gains field must load; the row starts at 0 dB.
+            File.WriteAllText(
+                settingsPath,
+                "{\"schemaVersion\":1,\"startWithWindows\":true,\"autoConnectDisabledIds\":[],\"volumes\":{\"redmi\":0.4}}");
+            var logs = new ConcurrentQueue<string>();
+            var store = new JsonSettingsStore(dir.Path);
+            var audio = new FakeAudioSinkService();
+            audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            var volume = new FakeDeviceVolumeService();
+            using (var coordinator = new DeviceCoordinator(
+                audio, volume, store, new InlineDispatcher(), FastOptions, logs.Enqueue))
+            {
+                coordinator.Start();
+                audio.CompleteEnumeration();
+                await WaitUntilConnectedAsync(coordinator, "redmi");
+                await WaitForActiveAsync(volume, "redmi");
+                var row = coordinator.Devices.Single();
+                Assert.Equal(0d, row.GainDb);
+                Assert.Equal(40, row.VolumePercent);
+                Assert.Near(0f, volume.ActiveGains["redmi"], 0.01f);
+
+                coordinator.SetGain("redmi", 8.3d);
+                Assert.Equal(8.5d, row.GainDb);
+                Assert.Near(8.5f, volume.ActiveGains["redmi"], 0.01f);
+                Assert.Near(0.4f, volume.Active["redmi"], 0.001f);
+                AssertActiveTargetsMatchConnectedRows(coordinator, volume);
+                await coordinator.ShutdownAsync();
+            }
+
+            var json = File.ReadAllText(settingsPath);
+            Assert.Contains("\"gains\"", json);
+            Assert.Contains("\"redmi\": 8.5", json);
+            Assert.Contains("\"schemaVersion\": 1", json);
+            var reloaded = new JsonSettingsStore(dir.Path);
+            Assert.Equal(8.5d, reloaded.Current.GetGain("redmi"));
+            Assert.Equal(1, reloaded.Current.SchemaVersion);
+
+            // A restarted coordinator (fresh services, reloaded settings) shows and applies the saved gain.
+            var restartedAudio = new FakeAudioSinkService();
+            restartedAudio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            var restartedVolume = new FakeDeviceVolumeService();
+            using (var restarted = new DeviceCoordinator(
+                restartedAudio, restartedVolume, reloaded, new InlineDispatcher(), FastOptions, logs.Enqueue))
+            {
+                restarted.Start();
+                restartedAudio.CompleteEnumeration();
+                await WaitUntilConnectedAsync(restarted, "redmi");
+                await WaitForActiveAsync(restartedVolume, "redmi");
+                Assert.Equal(8.5d, restarted.Devices.Single().GainDb);
+                Assert.Near(8.5f, restartedVolume.ActiveGains["redmi"], 0.01f);
+                Assert.Near(0.4f, restartedVolume.Active["redmi"], 0.001f);
+                AssertActiveTargetsMatchConnectedRows(restarted, restartedVolume);
+                await restarted.ShutdownAsync();
+            }
         });
 
         t.Add("coordinator.reconnect-action", async () =>
@@ -935,7 +1215,7 @@ public static class DeviceCoordinatorTests
             Assert.Equal(connects, h.Audio.ConnectCalls);
             Assert.Equal(DeviceStatus.Connected, rowB.Status);
             Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             Assert.True(h.Volume.Active.ContainsKey("b"));
             Assert.False(h.Volume.Active.ContainsKey("a"));
             await h.Coordinator.ShutdownAsync();
@@ -972,7 +1252,7 @@ public static class DeviceCoordinatorTests
             Assert.False(rowB.IsConnected);
             Assert.False(h.Audio.IsOpened("b"));
             Assert.False(h.Volume.Active.ContainsKey("b"));
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
 
             await WaitUntilAsync(
@@ -985,7 +1265,7 @@ public static class DeviceCoordinatorTests
             Assert.Null(rowB.Detail);
             Assert.Equal("已连接 · 独立音量", rowB.StatusText);
             Assert.True(h.Volume.Active.ContainsKey("b"));
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
             await h.Coordinator.ShutdownAsync();
         });
@@ -1022,7 +1302,7 @@ public static class DeviceCoordinatorTests
             Assert.False(h.Audio.IsOpened("b"));
             Assert.Equal(connects, h.Audio.ConnectCalls);
             Assert.True(h.Coordinator.Devices.All(r => r.Status == DeviceStatus.ManualDisconnected));
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             await h.Coordinator.ShutdownAsync();
         });
 
@@ -1072,7 +1352,7 @@ public static class DeviceCoordinatorTests
             Assert.Equal(connects, h.Audio.ConnectCalls);
             Assert.False(h.Coordinator.CanDisconnectAll);
             Assert.Equal(0, h.Volume.Active.Count);
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             Assert.Equal(1, h.Audio.CascadeRestoresScheduled);
             Assert.Equal(1, h.Audio.CascadeReopensSucceeded);
             await h.Coordinator.ShutdownAsync();
@@ -1124,11 +1404,11 @@ public static class DeviceCoordinatorTests
             Assert.Equal(connects, h.Audio.ConnectCalls);
             Assert.False(h.Coordinator.CanDisconnectAll);
             Assert.Equal(0, h.Volume.Active.Count);
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             await h.Coordinator.ShutdownAsync();
         });
 
-        t.Add("coordinator.active-volume-set-matches-connected-rows", async () =>
+        t.Add("coordinator.active-target-set-matches-connected-rows", async () =>
         {
             using var h = TestHarness.Create(FastOptions);
             h.Settings.Current.SetAutoConnectEnabled("a", false);
@@ -1141,13 +1421,17 @@ public static class DeviceCoordinatorTests
             await WaitForRowAsync(h.Coordinator, "b");
             var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
             var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
 
             await h.Coordinator.ConnectAsync("a");
             await h.Coordinator.ConnectAsync("b");
             Assert.Equal(DeviceStatus.Connected, rowA.Status);
             Assert.Equal(DeviceStatus.Connected, rowB.Status);
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            h.Coordinator.SetGain("a", 8.5d);
+            h.Coordinator.SetGain("b", 12d);
+            Assert.Near(8.5f, h.Volume.ActiveGains["a"], 0.01f);
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             Assert.True(h.Volume.Active.ContainsKey("a"));
             Assert.True(h.Volume.Active.ContainsKey("b"));
 
@@ -1161,12 +1445,15 @@ public static class DeviceCoordinatorTests
                 "reconnect blocked after its old connection was released");
             Assert.False(rowA.IsConnected);
             Assert.False(h.Volume.Active.ContainsKey("a"));
+            Assert.False(h.Volume.ActiveGains.ContainsKey("a"));
             Assert.True(h.Volume.Active.ContainsKey("b"));
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             h.Audio.ReleaseConnect("a");
             await reconnectTask;
             Assert.Equal(DeviceStatus.Connected, rowA.Status);
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Near(8.5f, h.Volume.ActiveGains["a"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             Assert.True(h.Volume.Active.ContainsKey("a"));
 
             // A failed Reconnect leaves A on ConnectFailed; the active set must drop A and keep B.
@@ -1175,21 +1462,26 @@ public static class DeviceCoordinatorTests
             Assert.Equal(DeviceStatus.ConnectFailed, rowA.Status);
             Assert.False(rowA.IsConnected);
             Assert.False(h.Volume.Active.ContainsKey("a"));
+            Assert.False(h.Volume.ActiveGains.ContainsKey("a"));
             Assert.True(h.Volume.Active.ContainsKey("b"));
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Near(12f, h.Volume.ActiveGains["b"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
 
             // A successful retry and a single disconnect keep the invariant as well.
             h.Audio.SetConnectResult("a", opened: true);
             await h.Coordinator.ReconnectAsync("a");
             Assert.Equal(DeviceStatus.Connected, rowA.Status);
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Near(8.5f, h.Volume.ActiveGains["a"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             await h.Coordinator.DisconnectAsync("b");
             Assert.Equal(DeviceStatus.ManualDisconnected, rowB.Status);
             Assert.False(h.Volume.Active.ContainsKey("b"));
+            Assert.False(h.Volume.ActiveGains.ContainsKey("b"));
             Assert.True(h.Volume.Active.ContainsKey("a"));
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Near(8.5f, h.Volume.ActiveGains["a"], 0.01f);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
             await h.Coordinator.ShutdownAsync();
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
         });
 
         t.Add("coordinator.shutdown-late-cascade-reopen-is-disconnected", async () =>
@@ -1236,7 +1528,7 @@ public static class DeviceCoordinatorTests
             Assert.False(h.Audio.IsOpened("b"));
             Assert.Equal(connects, h.Audio.ConnectCalls);
             Assert.Equal(0, h.Volume.Active.Count);
-            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            AssertActiveTargetsMatchConnectedRows(h.Coordinator, h.Volume);
         });
     }
 
@@ -1285,18 +1577,28 @@ public static class DeviceCoordinatorTests
             $"volume active set [{string.Join(", ", ids)}]");
     }
 
-    /// <summary>Invariant: the fake volume service's active set equals the currently connected rows.</summary>
-    private static void AssertActiveVolumesMatchConnectedRows(DeviceCoordinator coordinator, FakeDeviceVolumeService volume)
+    /// <summary>
+    /// Invariant: the fake volume service's active target set (volumes and gains) equals the currently
+    /// connected rows.
+    /// </summary>
+    private static void AssertActiveTargetsMatchConnectedRows(DeviceCoordinator coordinator, FakeDeviceVolumeService volume)
     {
         var expected = coordinator.Devices
             .Where(row => row.IsConnected)
-            .ToDictionary(row => row.Id, row => row.VolumePercent / 100f, StringComparer.Ordinal);
+            .ToDictionary(
+                row => row.Id,
+                row => new DeviceAudioTarget(row.VolumePercent / 100f, (float)row.GainDb),
+                StringComparer.Ordinal);
         var active = volume.Active;
+        var activeGains = volume.ActiveGains;
         Assert.Equal(expected.Count, active.Count, "active volume set count");
+        Assert.Equal(expected.Count, activeGains.Count, "active gain set count");
         foreach (var pair in expected)
         {
             Assert.True(active.TryGetValue(pair.Key, out var value), $"active volume set missing '{pair.Key}'");
-            Assert.Near(pair.Value, value, 0.001f, $"active volume for '{pair.Key}'");
+            Assert.Near(pair.Value.Volume, value, 0.001f, $"active volume for '{pair.Key}'");
+            Assert.True(activeGains.TryGetValue(pair.Key, out var gain), $"active gain set missing '{pair.Key}'");
+            Assert.Near(pair.Value.GainDb, gain, 0.01f, $"active gain for '{pair.Key}'");
         }
     }
 
@@ -1459,6 +1761,17 @@ public static class DeviceCoordinatorTests
         public DeviceCoordinator Coordinator { get; }
 
         public List<string> Logs { get; } = new();
+
+        public string[] LogsSnapshot
+        {
+            get
+            {
+                lock (Logs)
+                {
+                    return Logs.ToArray();
+                }
+            }
+        }
 
         public static TestHarness Create(AutoConnectOptions options, IUiDispatcher? dispatcher = null) => new(options, dispatcher);
 

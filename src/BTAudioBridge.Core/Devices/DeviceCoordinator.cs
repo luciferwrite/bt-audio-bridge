@@ -21,7 +21,8 @@ namespace BTAudioBridge.Core.Devices;
 /// a per-device <see cref="SemaphoreSlim"/>, and a run-scoped manual-disconnect hold (never persisted)
 /// always wins over auto-connect: a late <c>Opened</c> event cannot flip a row back to connected while
 /// a hold is set. The coordinator does not own the services: the app disposes the audio/volume
-/// services, <see cref="ShutdownAsync"/> only cancels loops, disconnects and clears active volumes.
+/// services, <see cref="ShutdownAsync"/> only cancels loops, disconnects and clears active audio targets
+/// (loopback volume and endpoint gain).
 /// </summary>
 public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
 {
@@ -51,7 +52,7 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
     private readonly List<Task> _loopTasks = new();
     private readonly HashSet<string> _pendingReconnects = new(StringComparer.Ordinal);
     private readonly Dictionary<string, FailureRecord> _lastFailures = new(StringComparer.Ordinal);
-    private Dictionary<string, float> _publishedActive = new(StringComparer.Ordinal);
+    private Dictionary<string, DeviceAudioTarget> _publishedActive = new(StringComparer.Ordinal);
 
     private bool _started;
     private bool _enumerationDone;
@@ -543,8 +544,9 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
 
     /// <summary>
     /// Sets the desired volume in percent (clamped 0..100), persists it, updates the row and - when the
-    /// device is connected - calls <see cref="IDeviceVolumeService.SetDesiredVolume"/>. A disconnected
-    /// device keeps the value for the next connection; no <c>SetActiveDevices</c> call is made here.
+    /// device is connected - calls <see cref="IDeviceVolumeService.SetDesiredVolume"/> while keeping the
+    /// row's gain in the active target set. A disconnected device keeps the value for the next
+    /// connection; no <c>SetActiveDevices</c> call is made here.
     /// </summary>
     public void SetVolume(string id, int percent)
     {
@@ -585,8 +587,69 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
 
                 if (_publishedActive.ContainsKey(id))
                 {
-                    _publishedActive[id] = clamped / 100f;
+                    _publishedActive[id] = _publishedActive[id] with { Volume = clamped / 100f };
                 }
+            }
+        }
+
+        SaveSettings();
+    }
+
+    /// <summary>
+    /// Sets the desired A2DP endpoint gain in dB (normalized through <see cref="AudioGain.Normalize"/> to
+    /// 0..24 dB in 0.5 dB steps), persists it, updates the row and - when the device is connected -
+    /// calls <see cref="IDeviceVolumeService.SetDesiredGain"/> while keeping the row's volume and gain in
+    /// the active target set. A disconnected device only stores the value and updates its row for the
+    /// next connection; no <c>SetActiveDevices</c>/<c>SetDesiredGain</c> call is made for it.
+    /// </summary>
+    public void SetGain(string id, double gainDb)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(id);
+        var normalized = AudioGain.Normalize(gainDb);
+
+        lock (_sync)
+        {
+            if (_disposed || _shuttingDown)
+            {
+                return;
+            }
+
+            if (!_byId.TryGetValue(id, out var row))
+            {
+                Log($"设置增益：未知设备 '{id}'");
+                return;
+            }
+
+            _settings.Current.SetGain(id, normalized);
+            row.SetGainDb(normalized);
+
+            var pushed = false;
+            if (row.IsConnected)
+            {
+                if (!_publishedActive.ContainsKey(id))
+                {
+                    PublishActiveVolumesLocked();
+                }
+
+                try
+                {
+                    _volume.SetDesiredGain(id, (float)normalized);
+                    pushed = true;
+                }
+                catch (Exception ex)
+                {
+                    Log($"设置增益失败：{row.Name}：{ex.GetType().Name}: {ex.Message}");
+                }
+
+                if (_publishedActive.ContainsKey(id))
+                {
+                    _publishedActive[id] = _publishedActive[id] with { GainDb = (float)normalized };
+                }
+            }
+
+            if (!row.IsConnected || pushed)
+            {
+                Log($"设置增益：{row.Name} → {AudioGain.Format(normalized)} dB");
             }
         }
 
@@ -794,7 +857,8 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
 
         var autoConnect = _settings.Current.IsAutoConnectEnabled(id);
         var volumePercent = ToPercent(_settings.Current.GetVolume(id));
-        var row = new DeviceRowViewModel(id, name, autoConnect, volumePercent);
+        var gainDb = _settings.Current.GetGain(id);
+        var row = new DeviceRowViewModel(id, name, autoConnect, volumePercent, gainDb);
         row.PropertyChanged += OnRowPropertyChanged;
         _byId[id] = row;
         _devices.Add(row);
@@ -971,7 +1035,7 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
                 }
 
                 row.SetVolumeWarning(true);
-                Log($"音量未映射（持续重试）：{row.Name}：{change.Detail ?? "无匹配会话"}");
+                Log($"{UiText.VolumeWarning}：{row.Name}：{change.Detail ?? "无匹配会话"}");
                 break;
 
             case VolumeMapState.Mapped:
@@ -979,13 +1043,16 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
                 var readback = change.AppliedVolume.HasValue
                     ? string.Format(CultureInfo.InvariantCulture, "{0:0}%", change.AppliedVolume.Value * 100f)
                     : "未知";
-                Log($"音量已映射：{row.Name} 读回 {readback}"
+                var readbackGain = change.AppliedGainDb.HasValue
+                    ? string.Format(CultureInfo.InvariantCulture, "{0:0.0} dB", change.AppliedGainDb.Value)
+                    : "未知";
+                Log($"音量/增益已映射：{row.Name} 读回 {readback}，增益 {readbackGain}"
                     + (string.IsNullOrWhiteSpace(change.Detail) ? string.Empty : $"（{change.Detail}）"));
                 break;
 
             case VolumeMapState.Unmapped:
-                // Unmapped 只是“还没会话”，不设置警告；警告只在超时后由 Warning 置位。
-                Log($"音量未映射：{row.Name}：{change.Detail ?? "无匹配会话"}");
+                // Unmapped 只是“还没会话”，不设置警告；警告只在超时或映射后的应用失败时由 Warning 置位。
+                Log($"音量/增益未映射：{row.Name}：{change.Detail ?? "无匹配会话"}");
                 break;
         }
     }
@@ -2104,12 +2171,12 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
 
     private void PublishActiveVolumesLocked()
     {
-        var active = new Dictionary<string, float>(StringComparer.Ordinal);
+        var active = new Dictionary<string, DeviceAudioTarget>(StringComparer.Ordinal);
         foreach (var row in _devices)
         {
             if (row.IsConnected)
             {
-                active[row.Id] = row.VolumePercent / 100f;
+                active[row.Id] = new DeviceAudioTarget(row.VolumePercent / 100f, (float)row.GainDb);
             }
             else if (row.IsVolumeWarning)
             {
@@ -2130,7 +2197,7 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex)
         {
-            Log($"更新活动音量集合失败：{ex.GetType().Name}: {ex.Message}");
+            Log($"更新活动音量/增益集合失败：{ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -2190,7 +2257,7 @@ public sealed class DeviceCoordinator : INotifyPropertyChanged, IDisposable
             || row.Status == DeviceStatus.Reconnecting;
     }
 
-    private static bool ActiveSetsEqual(Dictionary<string, float> left, Dictionary<string, float> right)
+    private static bool ActiveSetsEqual(Dictionary<string, DeviceAudioTarget> left, Dictionary<string, DeviceAudioTarget> right)
     {
         if (left.Count != right.Count)
         {

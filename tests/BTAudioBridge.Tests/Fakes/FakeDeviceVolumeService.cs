@@ -39,7 +39,7 @@ public sealed class FakeDeviceVolumeService : IDeviceVolumeService
         }
     }
 
-    /// <summary>Number of <see cref="SetActiveDevices"/> calls received (either overload).</summary>
+    /// <summary>Number of <see cref="SetActiveDevices"/> calls received.</summary>
     public int SetActiveDevicesCalls
     {
         get
@@ -154,19 +154,6 @@ public sealed class FakeDeviceVolumeService : IDeviceVolumeService
         {
             _startCalls++;
         }
-    }
-
-    /// <inheritdoc />
-    public void SetActiveDevices(IReadOnlyDictionary<string, float> desiredVolumes)
-    {
-        ArgumentNullException.ThrowIfNull(desiredVolumes);
-        var targets = new Dictionary<string, DeviceAudioTarget>(StringComparer.Ordinal);
-        foreach (var pair in desiredVolumes)
-        {
-            targets[pair.Key] = new DeviceAudioTarget(pair.Value, 0f);
-        }
-
-        SetActiveDevices(targets);
     }
 
     /// <inheritdoc />

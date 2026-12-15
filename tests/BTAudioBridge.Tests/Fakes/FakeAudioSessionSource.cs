@@ -9,14 +9,15 @@ namespace BTAudioBridge.Tests.Fakes;
 /// In-memory <see cref="IAudioSessionSource"/> for scheduler tests. Each device owns at most one
 /// simulated loopback session whose key, volume and endpoint gain are shared with every binding handed
 /// out by <see cref="Bind"/>; no real audio device or Core Audio call is involved. Tests can simulate
-/// external mixer/endpoint changes, failing endpoint gain reads/writes and a broken binding returned
-/// before the working one.
+/// external mixer/endpoint changes, failing session-volume or endpoint gain reads/writes and a broken
+/// binding returned before the working one.
 /// </summary>
 public sealed class FakeAudioSessionSource : IAudioSessionSource
 {
     private readonly object _sync = new();
     private readonly Dictionary<string, SessionState> _sessions = new(StringComparer.Ordinal);
     private readonly HashSet<string> _brokenFirst = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _failVolumeWrites = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failGainWrites = new(StringComparer.Ordinal);
     private readonly HashSet<string> _failGainReads = new(StringComparer.Ordinal);
     private readonly List<string[]> _bindRequests = new();
@@ -138,6 +139,26 @@ public sealed class FakeAudioSessionSource : IAudioSessionSource
             }
 
             return state.Mute;
+        }
+    }
+
+    /// <summary>
+    /// Makes every binding for <paramref name="deviceId"/> throw when its loopback session volume is
+    /// written, modelling an inaccessible session volume. Endpoint gain writes still work.
+    /// </summary>
+    public void FailVolumeWrites(string deviceId, bool fail = true)
+    {
+        ArgumentNullException.ThrowIfNull(deviceId);
+        lock (_sync)
+        {
+            if (fail)
+            {
+                _failVolumeWrites.Add(deviceId);
+            }
+            else
+            {
+                _failVolumeWrites.Remove(deviceId);
+            }
         }
     }
 
@@ -301,10 +322,15 @@ public sealed class FakeAudioSessionSource : IAudioSessionSource
         }
     }
 
-    private void WriteVolume(SessionState state, float volume)
+    private void WriteVolume(SessionState state, string deviceId, float volume)
     {
         lock (_sync)
         {
+            if (_failVolumeWrites.Contains(deviceId))
+            {
+                throw new InvalidOperationException($"Simulated session volume write failure for device '{deviceId}'.");
+            }
+
             state.Volume = volume;
         }
     }
@@ -398,7 +424,7 @@ public sealed class FakeAudioSessionSource : IAudioSessionSource
                     throw new InvalidOperationException("Simulated broken binding volume write.");
                 }
 
-                _source.WriteVolume(_state, value);
+                _source.WriteVolume(_state, DeviceId, value);
             }
         }
 

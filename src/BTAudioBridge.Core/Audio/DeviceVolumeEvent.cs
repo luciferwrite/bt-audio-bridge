@@ -13,8 +13,10 @@ public enum VolumeMapState
     Unmapped,
 
     /// <summary>
-    /// The active device stayed unmapped for at least
-    /// <see cref="DeviceVolumeOptions.UnmappedWarningDelay"/>; the worker keeps retrying.
+    /// The desired volume and/or endpoint gain are not in effect yet: either the active device stayed
+    /// unmapped for at least <see cref="DeviceVolumeOptions.UnmappedWarningDelay"/>, or a matching
+    /// loopback session exists but applying the volume/gain failed or was incomplete. Emitted once per
+    /// continuous failure; the worker keeps retrying and a later <see cref="Mapped"/> clears it.
     /// </summary>
     Warning,
 }
@@ -30,7 +32,10 @@ public enum VolumeMapState
 /// applying the desired volume; null for <see cref="VolumeMapState.Unmapped"/> and
 /// <see cref="VolumeMapState.Warning"/>.
 /// </param>
-/// <param name="Detail">Optional human-readable detail suitable for logs; not user-interface text.</param>
+/// <param name="Detail">
+/// Optional human-readable detail suitable for logs; not user-interface text. A Warning carries either
+/// the unmapped-timeout detail or <c>loopback session mapped but volume/gain apply failed; retrying</c>.
+/// </param>
 /// <param name="AppliedGainDb">
 /// For <see cref="VolumeMapState.Mapped"/>, the endpoint gain in dB read back from the first accepting
 /// binding after applying the desired gain; null for <see cref="VolumeMapState.Unmapped"/> and
