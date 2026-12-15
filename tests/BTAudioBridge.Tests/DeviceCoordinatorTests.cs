@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using BTAudioBridge.Core.Devices;
 using BTAudioBridge.Core.Models;
@@ -501,6 +503,289 @@ public static class DeviceCoordinatorTests
             Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
             await h.Coordinator.ShutdownAsync();
         });
+
+        t.Add("coordinator.deferred-dispatcher-disconnect-all-inflight-opened", async () =>
+        {
+            // Real events arrive on background threads and are posted to the UI thread. The deferred
+            // dispatcher keeps the late Opened event queued while DisconnectAllAsync sets the hold, then
+            // drains the queue in controlled order.
+            var ui = new DeferredDispatcher();
+            using var h = TestHarness.Create(FastOptions, ui);
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            h.Audio.SetConnectResult("redmi", opened: true, block: true);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+
+            await PumpUntilAsync(ui, () => h.Coordinator.Devices.Count == 1, label: "device row created");
+            var row = h.Coordinator.Devices.Single();
+            await PumpUntilAsync(
+                ui,
+                () => row.Status == DeviceStatus.Connecting && h.Audio.ConnectCalls == 1,
+                label: "auto connect blocked in flight");
+
+            var disconnectAll = h.Coordinator.DisconnectAllAsync();
+            h.Audio.ReleaseConnect("redmi");
+            await PumpUntilCompletedAsync(ui, disconnectAll, "DisconnectAllAsync completes");
+            await PumpUntilAsync(
+                ui,
+                () => row.Status == DeviceStatus.ManualDisconnected,
+                label: "late Opened did not win over the hold");
+
+            Assert.True(h.Audio.DisconnectCalls >= 1, "fake received the cleanup disconnect");
+            Assert.Equal(1, h.Audio.ConnectCalls);
+            Assert.False(h.Coordinator.CanDisconnectAll);
+            await PumpForAsync(ui, TimeSpan.FromMilliseconds(120)); // > retry delay (20 ms)
+            Assert.Equal(1, h.Audio.ConnectCalls);
+            Assert.Equal(DeviceStatus.ManualDisconnected, row.Status);
+            await PumpUntilCompletedAsync(ui, h.Coordinator.ShutdownAsync(), "ShutdownAsync completes");
+        });
+
+        t.Add("coordinator.deferred-dispatcher-connect-failed-and-unsupported", async () =>
+        {
+            var ui = new DeferredDispatcher();
+            using var h = TestHarness.Create(FastOptions, ui);
+            h.Settings.Current.SetAutoConnectEnabled("a", false);
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await PumpUntilAsync(ui, () => h.Coordinator.Devices.Count == 1, label: "row a created");
+            var rowA = h.Coordinator.Devices.Single();
+
+            // Manual connect fails; the event detail is delivered by the queued ConnectFailed event.
+            h.Audio.SetConnectResult("a", opened: false, failureDetail: "设备未在超时时间内响应。");
+            await h.Coordinator.ConnectAsync("a");
+            await PumpUntilAsync(
+                ui,
+                () => rowA.Status == DeviceStatus.ConnectFailed && rowA.Detail == "设备未在超时时间内响应。",
+                label: "ConnectFailed detail from the deferred event");
+            Assert.Equal("设备未在超时时间内响应。", rowA.StatusText);
+            Assert.Equal("重试", rowA.PrimaryActionText);
+            Assert.Equal(1, h.Audio.ConnectCalls);
+
+            // Unsupported is preserved even when the queued event is handled after the command
+            // continuation already wrote ConnectFailed; it is never turned into a retry.
+            h.Audio.SetConnectResult("a", opened: false, unsupported: true);
+            await h.Coordinator.ConnectAsync("a");
+            await PumpUntilAsync(
+                ui,
+                () => rowA.Status == DeviceStatus.Unsupported,
+                label: "Unsupported from the deferred event");
+            await PumpForAsync(ui, TimeSpan.FromMilliseconds(80));
+            Assert.Equal(2, h.Audio.ConnectCalls);
+            Assert.Equal(DeviceStatus.Unsupported, rowA.Status);
+            Assert.False(h.Coordinator.CanDisconnectAll);
+
+            // Auto-on Unsupported device discovered later: the queued Unsupported event cancels the
+            // loop and no auto retry follows.
+            h.Audio.SetConnectResult("b", opened: false, unsupported: true);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            await PumpUntilAsync(
+                ui,
+                () => h.Coordinator.Devices.Any(r => r.Id == "b"),
+                label: "row b created");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+            await PumpUntilAsync(
+                ui,
+                () => rowB.Status == DeviceStatus.Unsupported,
+                label: "auto Unsupported from the deferred event");
+            var callsAfterB = h.Audio.ConnectCalls;
+            Assert.Equal(3, callsAfterB);
+            await PumpForAsync(ui, TimeSpan.FromMilliseconds(120));
+            Assert.Equal(callsAfterB, h.Audio.ConnectCalls);
+            Assert.Equal(DeviceStatus.Unsupported, rowB.Status);
+            Assert.False(h.Coordinator.CanDisconnectAll);
+            await PumpUntilCompletedAsync(ui, h.Coordinator.ShutdownAsync(), "ShutdownAsync completes");
+        });
+
+        t.Add("coordinator.close-during-auto-confirm-reconnects", async () =>
+        {
+            // Regression for the auto-reconnect guarantee: a close can race the post-connect
+            // confirmation while the row is still Connecting (so the Close event is ignored), and the
+            // loop's success write can land after that event. The final re-check must downgrade the stale
+            // Connected and the pending reconnect must be replayed once the exiting loop cleaned up.
+            var ui = new DeferredDispatcher();
+            using var h = TestHarness.Create(FastOptions, ui);
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            h.Audio.SuppressConnectedEvents = true;
+            var openedChecks = 0;
+            h.Audio.IsOpenedHook = id =>
+            {
+                if (id != "redmi")
+                {
+                    return null;
+                }
+
+                if (Interlocked.Increment(ref openedChecks) != 1)
+                {
+                    return null;
+                }
+
+                // First call is the loop's confirmation check: report "opened" and queue a close event
+                // while the row is still Connecting; later calls report the real (closed) state.
+                h.Audio.SimulateUnexpectedClose("redmi");
+                return true;
+            };
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+
+            await PumpUntilAsync(ui, () => h.Coordinator.Devices.Count == 1, label: "device row created");
+            var row = h.Coordinator.Devices.Single();
+            await PumpUntilAsync(
+                ui,
+                () => h.Audio.ConnectCalls >= 2
+                    && row.Status == DeviceStatus.Connected
+                    && Volatile.Read(ref openedChecks) >= 4,
+                TimeSpan.FromSeconds(5),
+                "auto reconnect after a close during confirmation");
+
+            Assert.Equal(2, h.Audio.ConnectCalls);
+            Assert.Equal(4, openedChecks);
+            Assert.Equal(DeviceStatus.Connected, row.Status);
+            await PumpUntilCompletedAsync(ui, h.Coordinator.ShutdownAsync(), "ShutdownAsync completes");
+        });
+
+        t.Add("coordinator.notlinked-wake-poll-then-linked", async () =>
+        {
+            var options = new AutoConnectOptions
+            {
+                LinkedRetryDelays = new[] { TimeSpan.FromMilliseconds(150) },
+                WakeRetryDelays = new[] { TimeSpan.FromMilliseconds(25) },
+                MaxWakeAttempts = 2,
+                NotLinkedPollInterval = TimeSpan.FromMilliseconds(10),
+                NotLinkedWakeInterval = TimeSpan.FromMilliseconds(300),
+                UnexpectedDisconnectDelay = TimeSpan.FromMilliseconds(20),
+                OpenedConfirmDelay = TimeSpan.FromMilliseconds(5),
+            };
+            using var h = TestHarness.Create(options);
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.NotLinked);
+            h.Audio.SetConnectResult("redmi", opened: false, failureDetail: "未链接");
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitForRowAsync(h.Coordinator, "redmi");
+            var row = h.Coordinator.Devices.Single();
+
+            // NotLinked: wake attempts run with WakeRetryDelays while showing BluetoothNotConnected.
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.BluetoothNotConnected && h.Audio.ConnectCalls >= 1,
+                TimeSpan.FromSeconds(3),
+                "first wake attempt");
+            Assert.Equal("手机蓝牙未连接 · 正在尝试连接", row.StatusText);
+            await WaitUntilAsync(() => h.Audio.ConnectCalls >= 2, TimeSpan.FromSeconds(3), "second wake attempt");
+
+            // Wake attempts exhausted: fall back to polling the link; no ConnectAsync during polling.
+            var queriesAtTwo = h.Audio.LinkQueryCalls;
+            await WaitUntilAsync(
+                () => h.Audio.LinkQueryCalls >= queriesAtTwo + 3,
+                TimeSpan.FromSeconds(3),
+                "link polling after wake attempts");
+            Assert.Equal(2, h.Audio.ConnectCalls);
+
+            // After NotLinkedWakeInterval exactly one extra wake is allowed (call 3), then polling resumes.
+            await WaitUntilAsync(() => h.Audio.ConnectCalls >= 3, TimeSpan.FromSeconds(3), "extra wake after NotLinkedWakeInterval");
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.BluetoothNotConnected,
+                TimeSpan.FromSeconds(3),
+                "BluetoothNotConnected after the extra wake");
+            var queriesAtThree = h.Audio.LinkQueryCalls;
+            await WaitUntilAsync(
+                () => h.Audio.LinkQueryCalls >= queriesAtThree + 3,
+                TimeSpan.FromSeconds(3),
+                "polling after the extra wake");
+            Assert.Equal(3, h.Audio.ConnectCalls);
+
+            // Link becomes Linked while connect still fails: the normal retry path shows Waiting.
+            h.Audio.SetLink("redmi", BluetoothLinkState.Linked);
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.Waiting && h.Audio.ConnectCalls >= 4,
+                TimeSpan.FromSeconds(3),
+                "linked attempt after polling");
+            Assert.Equal(4, h.Audio.ConnectCalls);
+
+            // Back to NotLinked: a Linked/Unknown iteration reset the wake counter, so two wake attempts
+            // are allowed again (calls 5 and 6).
+            h.Audio.SetLink("redmi", BluetoothLinkState.NotLinked);
+            await WaitUntilAsync(() => h.Audio.ConnectCalls >= 6, TimeSpan.FromSeconds(3), "two wake attempts after the Linked reset");
+            Assert.Equal(6, h.Audio.ConnectCalls);
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.BluetoothNotConnected,
+                TimeSpan.FromSeconds(3),
+                "BluetoothNotConnected after the reset wakes");
+
+            // Link up and connect succeeds: the loop ends Connected.
+            h.Audio.SetLink("redmi", BluetoothLinkState.Linked);
+            h.Audio.SetConnectResult("redmi", opened: true);
+            await WaitUntilAsync(() => row.Status == DeviceStatus.Connected, TimeSpan.FromSeconds(3), "connected once the link is up");
+            Assert.Equal(7, h.Audio.ConnectCalls);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.reconnect-failure-rearms-auto", async () =>
+        {
+            var ui = new DeferredDispatcher();
+            using var h = TestHarness.Create(FastOptions, ui);
+            h.Settings.Current.SetAutoConnectEnabled("redmi", false);
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await PumpUntilAsync(ui, () => h.Coordinator.Devices.Count == 1, label: "row created");
+            var row = h.Coordinator.Devices.Single();
+            await h.Coordinator.ConnectAsync("redmi");
+            ui.PumpAll(); // drain the queued Connected event
+            Assert.Equal(DeviceStatus.Connected, row.Status);
+            h.Coordinator.SetAutoConnect("redmi", true);
+            h.Coordinator.SetVolume("redmi", 40);
+            Assert.True(row.AutoConnect);
+
+            // Reconnect fails: the row shows ConnectFailed with the event's detail while auto-connect
+            // stays on and the loop is re-armed for a background retry. Pump one action at a time so the
+            // queued ConnectFailed event is handled before the re-armed loop's next transition.
+            h.Audio.SetConnectResult("redmi", opened: false, failureDetail: "连接超时");
+            await h.Coordinator.ReconnectAsync("redmi");
+            await PumpOneUntilAsync(
+                ui,
+                () => row.Status == DeviceStatus.ConnectFailed && row.Detail == "连接超时",
+                label: "ConnectFailed detail for the reconnect failure");
+            Assert.Equal("连接超时", row.StatusText);
+            Assert.Equal("重试", row.PrimaryActionText);
+            Assert.True(row.AutoConnect);
+            Assert.Equal(40, row.VolumePercent);
+            Assert.True(h.Settings.Current.IsAutoConnectEnabled("redmi"));
+            Assert.Near(0.4f, h.Settings.Current.GetVolume("redmi"), 0.001f);
+
+            var callsAfterFailure = h.Audio.ConnectCalls;
+            await PumpUntilAsync(
+                ui,
+                () => h.Audio.ConnectCalls > callsAfterFailure,
+                TimeSpan.FromSeconds(3),
+                "auto loop re-armed after the reconnect failure");
+            h.Audio.SetConnectResult("redmi", opened: true);
+            await PumpUntilAsync(
+                ui,
+                () => row.Status == DeviceStatus.Connected,
+                TimeSpan.FromSeconds(3),
+                "auto retry reconnects after the reconnect failure");
+            Assert.True(h.Audio.ConnectCalls >= callsAfterFailure + 1);
+            Assert.True(row.AutoConnect);
+            Assert.Equal(40, row.VolumePercent);
+            await PumpUntilCompletedAsync(ui, h.Coordinator.ShutdownAsync(), "ShutdownAsync completes");
+        });
+
+        t.Add("coordinator.shutdown-and-dispose-leave-services-to-the-app", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilConnectedAsync(h.Coordinator, "redmi");
+
+            await h.Coordinator.ShutdownAsync();
+            Assert.Equal(0, h.Audio.DisposeCount);
+            Assert.Equal(0, h.Volume.DisposeCount);
+
+            h.Coordinator.Dispose();
+            Assert.Equal(0, h.Audio.DisposeCount);
+            Assert.Equal(0, h.Volume.DisposeCount);
+        });
     }
 
     private static AutoConnectOptions CreateOptions(
@@ -548,11 +833,143 @@ public static class DeviceCoordinatorTests
             $"volume active set [{string.Join(", ", ids)}]");
     }
 
+    /// <summary>
+    /// Pumps the deferred dispatcher until <paramref name="condition"/> holds. Queue order is fully
+    /// controlled by the test thread; the short poll only waits for background loop threads to post work.
+    /// </summary>
+    private static async Task PumpUntilAsync(
+        DeferredDispatcher dispatcher,
+        Func<bool> condition,
+        TimeSpan? timeout = null,
+        string? label = null)
+    {
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(condition);
+        var limit = timeout ?? TimeSpan.FromSeconds(3);
+        var stopwatch = Stopwatch.StartNew();
+        while (true)
+        {
+            dispatcher.PumpAll();
+            if (condition())
+            {
+                return;
+            }
+
+            if (stopwatch.Elapsed >= limit)
+            {
+                throw new AssertException(
+                    $"Timed out after {limit.TotalMilliseconds:0} ms waiting for {label ?? "condition"} while pumping the deferred dispatcher.");
+            }
+
+            await Task.Delay(5);
+        }
+    }
+
+    /// <summary>Pumps one queued UI action at a time until <paramref name="condition"/> holds.</summary>
+    private static async Task PumpOneUntilAsync(
+        DeferredDispatcher dispatcher,
+        Func<bool> condition,
+        TimeSpan? timeout = null,
+        string? label = null)
+    {
+        ArgumentNullException.ThrowIfNull(dispatcher);
+        ArgumentNullException.ThrowIfNull(condition);
+        var limit = timeout ?? TimeSpan.FromSeconds(3);
+        var stopwatch = Stopwatch.StartNew();
+        while (true)
+        {
+            if (condition())
+            {
+                return;
+            }
+
+            if (stopwatch.Elapsed >= limit)
+            {
+                throw new AssertException(
+                    $"Timed out after {limit.TotalMilliseconds:0} ms waiting for {label ?? "condition"} while pumping one deferred action at a time.");
+            }
+
+            if (dispatcher.PumpOne() == 0)
+            {
+                await Task.Delay(5);
+            }
+        }
+    }
+
+    /// <summary>Pumps the deferred dispatcher until <paramref name="task"/> completes, then awaits it.</summary>
+    private static async Task PumpUntilCompletedAsync(
+        DeferredDispatcher dispatcher,
+        Task task,
+        string label,
+        TimeSpan? timeout = null)
+    {
+        await PumpUntilAsync(dispatcher, () => task.IsCompleted, timeout, label);
+        await task;
+    }
+
+    /// <summary>Keeps pumping for a bounded negative assertion (e.g. "no reconnect within N ms").</summary>
+    private static async Task PumpForAsync(DeferredDispatcher dispatcher, TimeSpan duration)
+    {
+        var stopwatch = Stopwatch.StartNew();
+        while (true)
+        {
+            dispatcher.PumpAll();
+            if (stopwatch.Elapsed >= duration)
+            {
+                return;
+            }
+
+            await Task.Delay(5);
+        }
+    }
+
+    /// <summary>
+    /// Queueing dispatcher that behaves like WPF's <c>Dispatcher.BeginInvoke</c>: <see cref="Post"/> only
+    /// enqueues, and the test thread drains the queue explicitly. This exercises the real marshalled
+    /// event path (events are not executed inline on the raising thread) with deterministic ordering.
+    /// </summary>
+    private sealed class DeferredDispatcher : IUiDispatcher
+    {
+        private readonly ConcurrentQueue<Action> _queue = new();
+
+        public int PendingCount => _queue.Count;
+
+        public void Post(Action action)
+        {
+            ArgumentNullException.ThrowIfNull(action);
+            _queue.Enqueue(action);
+        }
+
+        public int PumpOne()
+        {
+            if (!_queue.TryDequeue(out var action))
+            {
+                return 0;
+            }
+
+            action();
+            return 1;
+        }
+
+        public int PumpAll()
+        {
+            var pumped = 0;
+            while (_queue.TryDequeue(out var action))
+            {
+                action();
+                pumped++;
+            }
+
+            return pumped;
+        }
+    }
+
     /// <summary>Wires the fakes, an <see cref="InlineDispatcher"/> and a coordinator; can restart over the same services.</summary>
     private sealed class TestHarness : IDisposable
     {
         private TestHarness(
             AutoConnectOptions options,
+            IUiDispatcher? dispatcher = null,
             FakeAudioSinkService? audio = null,
             FakeDeviceVolumeService? volume = null,
             FakeSettingsStore? settings = null)
@@ -560,7 +977,7 @@ public static class DeviceCoordinatorTests
             Audio = audio ?? new FakeAudioSinkService();
             Volume = volume ?? new FakeDeviceVolumeService();
             Settings = settings ?? new FakeSettingsStore();
-            Dispatcher = new InlineDispatcher();
+            Dispatcher = dispatcher ?? new InlineDispatcher();
             Coordinator = new DeviceCoordinator(Audio, Volume, Settings, Dispatcher, options, Log);
         }
 
@@ -570,16 +987,16 @@ public static class DeviceCoordinatorTests
 
         public FakeSettingsStore Settings { get; }
 
-        public InlineDispatcher Dispatcher { get; }
+        public IUiDispatcher Dispatcher { get; }
 
         public DeviceCoordinator Coordinator { get; }
 
         public List<string> Logs { get; } = new();
 
-        public static TestHarness Create(AutoConnectOptions options) => new(options);
+        public static TestHarness Create(AutoConnectOptions options, IUiDispatcher? dispatcher = null) => new(options, dispatcher);
 
         /// <summary>Creates a second coordinator over the same fake services and settings.</summary>
-        public TestHarness Restart(AutoConnectOptions options) => new(options, Audio, Volume, Settings);
+        public TestHarness Restart(AutoConnectOptions options) => new(options, audio: Audio, volume: Volume, settings: Settings);
 
         public void Dispose()
         {

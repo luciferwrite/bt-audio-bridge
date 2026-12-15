@@ -101,6 +101,20 @@ public sealed class FakeAudioSinkService : IAudioSinkService
     }
 
     /// <summary>
+    /// Optional test hook invoked at the start of <see cref="IsOpened"/>; a non-null return value
+    /// overrides the real state for that call. Used by coordinator tests to inject a close exactly
+    /// during the post-connect confirmation check.
+    /// </summary>
+    public Func<string, bool?>? IsOpenedHook { get; set; }
+
+    /// <summary>
+    /// When true, a successful <see cref="ConnectAsync"/> does not raise
+    /// <see cref="ConnectionChanged"/> (<see cref="DeviceStatus.Connected"/>), so tests can keep the row
+    /// in Connecting while exercising a close that races the post-connect confirmation.
+    /// </summary>
+    public bool SuppressConnectedEvents { get; set; }
+
+    /// <summary>
     /// Adds (or replaces) a paired device. If the fake has already been started, <see cref="DeviceFound"/>
     /// is raised immediately; otherwise the device is announced by the next <see cref="Start"/>.
     /// </summary>
@@ -314,6 +328,16 @@ public sealed class FakeAudioSinkService : IAudioSinkService
     /// <inheritdoc />
     public bool IsOpened(string deviceId)
     {
+        var hook = IsOpenedHook;
+        if (hook is not null)
+        {
+            var overridden = hook(deviceId);
+            if (overridden.HasValue)
+            {
+                return overridden.Value;
+            }
+        }
+
         lock (_sync)
         {
             return _devices.TryGetValue(deviceId, out var device) && device.Opened;
@@ -395,7 +419,11 @@ public sealed class FakeAudioSinkService : IAudioSinkService
             }
         }
 
-        ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, true, DeviceStatus.Connected, null));
+        if (!SuppressConnectedEvents)
+        {
+            ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, true, DeviceStatus.Connected, null));
+        }
+
         return true;
     }
 
