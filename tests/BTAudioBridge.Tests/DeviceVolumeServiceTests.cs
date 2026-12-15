@@ -11,7 +11,7 @@ namespace BTAudioBridge.Tests;
 
 public static class DeviceVolumeServiceTests
 {
-    // Millisecond timings so the 8 tests stay fast and the waits are not dominated by the 1 s / 10 s defaults.
+    // Millisecond timings so the tests stay fast and the waits are not dominated by the 1 s / 10 s defaults.
     private static readonly DeviceVolumeOptions FastOptions = new()
     {
         ScanInterval = TimeSpan.FromMilliseconds(20),
@@ -258,6 +258,451 @@ public static class DeviceVolumeServiceTests
             Assert.Near(0.9f, src.Volume("dev"), 0.001f);
             svc.Dispose(); // 幂等，不抛异常，也不重复释放 source
             Assert.Equal(1, src.DisposeCount);
+        });
+
+        t.Add("volume.gain-applies-and-reads-back", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            var logs = new List<string>();
+            using var svc = new DeviceVolumeService(src, FastOptions, message =>
+            {
+                lock (logs)
+                {
+                    logs.Add(message);
+                }
+            });
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "volume and gain applied");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
+                label: "Mapped event");
+            var mapped = events.First(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped);
+            Assert.Near(0.25f, mapped.AppliedVolume!.Value, 0.001f);
+            Assert.Near(8.5f, mapped.AppliedGainDb!.Value, 0.01f);
+
+            List<string> logSnapshot;
+            lock (logs)
+            {
+                logSnapshot = logs.ToList();
+            }
+
+            // The worker logs both the target and the readback for the applied device.
+            Assert.True(
+                logSnapshot.Any(message => message.Contains("device 'dev'", StringComparison.Ordinal)
+                    && message.Contains("target", StringComparison.Ordinal)
+                    && message.Contains("readback", StringComparison.Ordinal)
+                    && message.Contains("8.5", StringComparison.Ordinal)),
+                "expected an apply log with target and readback gain");
+        });
+
+        t.Add("volume.gain-change-only-rewrites", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "initial volume and gain applied");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 1,
+                label: "first Mapped event");
+
+            // Change both values behind the scheduler's back, then move only the gain target. The rewrite
+            // must re-apply the volume target too.
+            src.SetExternalVolume("dev", 0.9f);
+            src.SetExternalGain("dev", 3.0f);
+            svc.SetDesiredGain("dev", 12f);
+
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 12f) < 0.01f,
+                label: "volume and gain reapplied after a gain-only change");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped
+                    && e.AppliedGainDb is float gain && Math.Abs(gain - 12f) < 0.01f),
+                label: "Mapped event with the new gain");
+            var mapped = events.Where(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped).ToList();
+            Assert.Equal(2, mapped.Count);
+            Assert.Near(0.25f, mapped[^1].AppliedVolume!.Value, 0.001f);
+            Assert.Near(12f, mapped[^1].AppliedGainDb!.Value, 0.01f);
+        });
+
+        t.Add("volume.volume-change-only-rewrites-gain", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "initial volume and gain applied");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 1,
+                label: "first Mapped event");
+
+            src.SetExternalGain("dev", 3.0f);
+            svc.SetDesiredVolume("dev", 0.5f);
+
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.5f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "gain and volume reapplied after a volume-only change");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 2,
+                label: "second Mapped event");
+            var mapped = events.Where(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped).ToList();
+            Assert.Near(0.5f, mapped[^1].AppliedVolume!.Value, 0.001f);
+            Assert.Near(8.5f, mapped[^1].AppliedGainDb!.Value, 0.01f); // gain target was rewritten from 3.0
+        });
+
+        t.Add("volume.unchanged-targets-do-not-rewrite-gain", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "initial volume and gain applied");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 1,
+                label: "first Mapped event");
+
+            var mappedBefore = events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped);
+            src.SetExternalVolume("dev", 0.9f);
+            src.SetExternalGain("dev", 3.0f);
+            await Task.Delay(120);
+            Assert.Near(0.9f, src.Volume("dev"), 0.001f); // external volume change is preserved
+            Assert.Near(3.0f, src.Gain("dev"), 0.01f); // external gain change is preserved
+            Assert.Equal(mappedBefore, events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped));
+
+            // Re-sending the same normalized values is not a target change either.
+            svc.SetDesiredVolume("dev", 0.25f);
+            svc.SetDesiredGain("dev", 8.5f);
+            await Task.Delay(80);
+            Assert.Near(0.9f, src.Volume("dev"), 0.001f);
+            Assert.Near(3.0f, src.Gain("dev"), 0.01f);
+            Assert.Equal(mappedBefore, events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped));
+        });
+
+        t.Add("volume.gain-write-failure-retries", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            src.FailGainWrites("dev");
+            var logs = new List<string>();
+            using var svc = new DeviceVolumeService(src, FastOptions, message =>
+            {
+                lock (logs)
+                {
+                    logs.Add(message);
+                }
+            });
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+
+            await WaitUntilAsync(
+                () =>
+                {
+                    lock (logs)
+                    {
+                        return logs.Count(m => m.Contains("gain write failed", StringComparison.Ordinal)) >= 2;
+                    }
+                },
+                label: "at least two failed gain write attempts");
+            Assert.Near(1.0f, src.Volume("dev"), 0.001f); // gain failed first, so volume was not partially applied
+            Assert.Near(0f, src.Gain("dev"), 0.01f);
+            Assert.Equal(0, events.Count); // no Mapped, and no Unmapped/Warning because the session exists
+
+            src.FailGainWrites("dev", fail: false);
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "volume and gain applied once the gain write succeeds");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped
+                    && e.AppliedVolume is float volume && Math.Abs(volume - 0.25f) < 0.001f
+                    && e.AppliedGainDb is float gain && Math.Abs(gain - 8.5f) < 0.01f),
+                label: "Mapped event after the retry succeeded");
+            Assert.False(events.Any(e => e.State != VolumeMapState.Mapped), "only Mapped events are expected");
+        });
+
+        t.Add("volume.gain-applied-after-unmapped-recovery", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Unmapped),
+                label: "Unmapped event");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning),
+                label: "Warning event");
+            var warning = events.First(e => e.DeviceId == "dev" && e.State == VolumeMapState.Warning);
+            Assert.Null(warning.AppliedVolume);
+            Assert.Null(warning.AppliedGainDb); // warning carries no readback for either value
+            Assert.Contains("no matching loopback session", warning.Detail); // Detail semantics unchanged
+            Assert.False(events.Any(e => e.State == VolumeMapState.Mapped));
+
+            src.Add("dev", "s1", 1.0f, gain: 0f);
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "volume and gain applied after the session appears");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
+                label: "Mapped event after recovery");
+            var mapped = events.First(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped);
+            Assert.Near(0.25f, mapped.AppliedVolume!.Value, 0.001f);
+            Assert.Near(8.5f, mapped.AppliedGainDb!.Value, 0.01f);
+        });
+
+        t.Add("volume.session-recreation-reapplies-gain", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "initial volume and gain applied");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 1,
+                label: "first Mapped event");
+
+            src.ReplaceSession("dev", "s2", 0.9f, gain: 0f); // new session key, endpoint gain reset
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "volume and gain reapplied after the session key changed");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) >= 2,
+                label: "second Mapped event");
+            var mapped = events.Where(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped).ToList();
+            Assert.Equal(2, mapped.Count);
+            Assert.Near(0.25f, mapped[^1].AppliedVolume!.Value, 0.001f);
+            Assert.Near(8.5f, mapped[^1].AppliedGainDb!.Value, 0.01f);
+        });
+
+        t.Add("volume.removed-device-stops-gain-writes", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            using IDeviceVolumeService svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "initial volume and gain applied");
+            await WaitUntilAsync(
+                () => events.Count(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped) == 1,
+                label: "Mapped event");
+
+            svc.RemoveDevice("dev");
+            src.SetExternalVolume("dev", 0.9f);
+            src.SetExternalGain("dev", 3.0f);
+            await Task.Delay(120);
+            Assert.Equal(1, events.Count); // removing emits nothing and stops further events
+            Assert.Near(0.9f, src.Volume("dev"), 0.001f); // no volume write after removal
+            Assert.Near(3.0f, src.Gain("dev"), 0.01f); // no gain write after removal
+        });
+
+        t.Add("volume.volume-only-overload-defaults-gain-to-zero", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f, gain: 12f); // a pre-existing endpoint gain
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, float> { ["dev"] = 0.25f }); // volume-only overload
+
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev")) < 0.01f,
+                label: "volume applied and gain defaulted to 0 dB");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
+                label: "Mapped event");
+            var mapped = events.First(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped);
+            Assert.Near(0.25f, mapped.AppliedVolume!.Value, 0.001f);
+            Assert.Near(0f, mapped.AppliedGainDb!.Value, 0.01f);
+        });
+
+        t.Add("volume.set-desired-gain-ignores-inactive", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("a", "sa", 1.0f);
+            src.Add("b", "sb", 1.0f, gain: 7f);
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["a"] = new(0.25f, 8.5f) });
+            await WaitUntilAsync(
+                () => Math.Abs(src.Gain("a") - 8.5f) < 0.01f,
+                label: "active device gain applied");
+
+            svc.SetDesiredGain("b", 12f); // b is not active: must be ignored
+            await Task.Delay(80);
+            Assert.Near(7f, src.Gain("b"), 0.01f); // untouched
+            Assert.Near(1.0f, src.Volume("b"), 0.001f);
+            Assert.SequenceEqual(new[] { "a" }, src.LastRequestedDeviceIds);
+            Assert.False(events.Any(e => e.DeviceId == "b"));
+        });
+
+        t.Add("volume.independent-device-gains", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("a", "sa", 1.0f);
+            src.Add("b", "sb", 1.0f);
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget>
+            {
+                ["a"] = new(0.2f, 8.5f),
+                ["b"] = new(0.7f, 12f),
+            });
+
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("a") - 0.2f) < 0.001f && Math.Abs(src.Gain("a") - 8.5f) < 0.01f
+                    && Math.Abs(src.Volume("b") - 0.7f) < 0.001f && Math.Abs(src.Gain("b") - 12f) < 0.01f,
+                label: "both devices' volume and gain applied");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "a" && e.State == VolumeMapState.Mapped)
+                    && events.Any(e => e.DeviceId == "b" && e.State == VolumeMapState.Mapped),
+                label: "Mapped events for both devices");
+
+            svc.SetDesiredGain("a", 24f);
+            await WaitUntilAsync(
+                () => Math.Abs(src.Gain("a") - 24f) < 0.01f,
+                label: "device a gain updated");
+            await Task.Delay(80);
+
+            // b keeps its own gain and is not rewritten because its targets did not change.
+            Assert.Near(12f, src.Gain("b"), 0.01f);
+            Assert.Near(0.7f, src.Volume("b"), 0.001f);
+            Assert.Equal(1, events.Count(e => e.DeviceId == "b" && e.State == VolumeMapState.Mapped));
+        });
+
+        t.Add("volume.gain-target-normalized", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            using var svc = new DeviceVolumeService(src, FastOptions);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 99f) });
+            await WaitUntilAsync(
+                () => Math.Abs(src.Gain("dev") - 24f) < 0.01f,
+                label: "out-of-range gain clamped to 24 dB");
+
+            svc.SetDesiredGain("dev", 7.3f);
+            await WaitUntilAsync(
+                () => Math.Abs(src.Gain("dev") - 7.5f) < 0.01f,
+                label: "SetDesiredGain rounds to the nearest 0.5 dB");
+
+            svc.SetDesiredGain("dev", -5f);
+            await WaitUntilAsync(
+                () => Math.Abs(src.Gain("dev")) < 0.01f,
+                label: "negative gain clamped to 0 dB");
+
+            svc.SetDesiredGain("dev", float.NaN);
+            await Task.Delay(60);
+            Assert.Near(0f, src.Gain("dev"), 0.01f);
+        });
+
+        t.Add("volume.gain-readback-failure-falls-back-to-target", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            src.FailGainReads("dev");
+            var logs = new List<string>();
+            using var svc = new DeviceVolumeService(src, FastOptions, message =>
+            {
+                lock (logs)
+                {
+                    logs.Add(message);
+                }
+            });
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "volume and gain written");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
+                label: "Mapped event even though gain readback failed");
+            var mapped = events.First(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped);
+            Assert.Near(0.25f, mapped.AppliedVolume!.Value, 0.001f);
+            Assert.Near(8.5f, mapped.AppliedGainDb!.Value, 0.01f); // target fallback
+            lock (logs)
+            {
+                Assert.True(logs.Any(message => message.Contains("gain readback failed", StringComparison.Ordinal)));
+            }
+        });
+
+        t.Add("volume.one-good-binding-accepts-both", async () =>
+        {
+            var src = new FakeAudioSessionSource();
+            src.Add("dev", "s1", 1.0f);
+            src.AddBrokenBindingFirst("dev"); // the first loopback binding cannot be written
+            var logs = new List<string>();
+            using var svc = new DeviceVolumeService(src, FastOptions, message =>
+            {
+                lock (logs)
+                {
+                    logs.Add(message);
+                }
+            });
+            var events = new ConcurrentQueue<DeviceVolumeEvent>();
+            svc.Changed += e => events.Enqueue(e);
+            svc.Start();
+            svc.SetActiveDevices(new Dictionary<string, DeviceAudioTarget> { ["dev"] = new(0.25f, 8.5f) });
+
+            await WaitUntilAsync(
+                () => Math.Abs(src.Volume("dev") - 0.25f) < 0.001f && Math.Abs(src.Gain("dev") - 8.5f) < 0.01f,
+                label: "volume and gain applied through the working binding");
+            await WaitUntilAsync(
+                () => events.Any(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped),
+                label: "Mapped event from the working binding");
+            var mapped = events.First(e => e.DeviceId == "dev" && e.State == VolumeMapState.Mapped);
+            Assert.Near(0.25f, mapped.AppliedVolume!.Value, 0.001f); // readback from the working binding
+            Assert.Near(8.5f, mapped.AppliedGainDb!.Value, 0.01f); // not the broken binding's -96 dB
+            lock (logs)
+            {
+                Assert.True(logs.Any(message => message.Contains("gain write failed", StringComparison.Ordinal)));
+            }
+
+            await WaitUntilAsync(
+                () => src.BindingDisposeCount >= 2,
+                label: "both bindings disposed at the end of the round");
         });
     }
 }

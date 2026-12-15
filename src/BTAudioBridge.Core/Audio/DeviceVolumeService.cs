@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -8,18 +9,19 @@ using System.Threading;
 namespace BTAudioBridge.Core.Audio;
 
 /// <summary>
-/// Applies one desired loopback volume per active device. Callers publish the active set and the
-/// desired volumes; a dedicated background worker rescans the session source and applies a volume
-/// only when the device has just been mapped, its session set changed, or its desired volume changed.
-/// Once applied, the session is left alone, so a manual change in the Windows Volume Mixer is not
-/// overwritten until the user moves the slider or the session is recreated.
+/// Applies one desired loopback volume and one desired A2DP endpoint gain per active device. Callers
+/// publish the active set and the desired targets; a dedicated background worker rescans the session
+/// source and applies the targets only when the device has just been mapped, its session set changed, or
+/// one of its desired values changed. Once applied, the session and endpoint are left alone, so a manual
+/// change in the Windows Volume Mixer is not overwritten until the user changes a value or the session is
+/// recreated.
 /// </summary>
 public interface IDeviceVolumeService : IDisposable
 {
     /// <summary>
     /// Raised synchronously on the worker thread when a device's mapping state changes: when the
-    /// desired volume is applied (including a re-apply after a session change), when an active device
-    /// first has no matching session, and once when it has stayed unmapped for
+    /// desired volume and gain are applied (including a re-apply after a session change), when an active
+    /// device first has no matching session, and once when it has stayed unmapped for
     /// <see cref="DeviceVolumeOptions.UnmappedWarningDelay"/>. Subscribers must not block and must
     /// marshal to their own thread if needed.
     /// </summary>
@@ -32,20 +34,36 @@ public interface IDeviceVolumeService : IDisposable
     void Start();
 
     /// <summary>
-    /// Replaces the set of active devices and their desired volumes. Devices that are no longer in the
-    /// set have their cached mapping and unmapped timer cleared and are never touched. A device that
-    /// stays active keeps its cached mapping, so an unchanged desired volume is not re-applied.
-    /// Volumes are normalized like <c>AppSettings</c>: NaN/infinity become 1.0 and finite values clamp
-    /// to 0..1.
+    /// Replaces the set of active devices and their desired audio targets. Devices that are no longer in
+    /// the set have their cached mapping and unmapped timer cleared and are never touched. A device that
+    /// stays active keeps its cached mapping, so unchanged targets are not re-applied. Volumes are
+    /// normalized like <c>AppSettings</c>: NaN/infinity become 1.0 and finite values clamp to 0..1. Gains
+    /// are normalized like <c>AppSettings</c>: NaN/infinity become 0 dB, finite values clamp to 0..24 dB
+    /// and round to the nearest 0.5 dB.
+    /// </summary>
+    void SetActiveDevices(IReadOnlyDictionary<string, DeviceAudioTarget> targets);
+
+    /// <summary>
+    /// Replaces the set of active devices and their desired loopback volumes, using 0 dB as the desired
+    /// gain for every device. Kept for callers that do not supply gains yet; prefer the target overload.
     /// </summary>
     void SetActiveDevices(IReadOnlyDictionary<string, float> desiredVolumes);
 
     /// <summary>
     /// Updates the desired volume of a device that is currently active. Devices outside the active set
-    /// are ignored; add them with <see cref="SetActiveDevices"/> first. The worker applies the new value
-    /// only when it differs from the last applied target by more than 0.001.
+    /// are ignored; add them with <c>SetActiveDevices</c> first. The worker applies the new value only
+    /// when the target differs from the last applied target by more than 0.001.
     /// </summary>
     void SetDesiredVolume(string deviceId, float volume);
+
+    /// <summary>
+    /// Updates the desired endpoint gain of a device that is currently active. Devices outside the active
+    /// set are ignored; add them with <c>SetActiveDevices</c> first. The gain is normalized like
+    /// <c>AppSettings</c> (NaN/infinity become 0 dB, finite values clamp to 0..24 dB and round to the
+    /// nearest 0.5 dB). The worker applies the new value only when the target differs from the last
+    /// applied target by more than 0.01 dB.
+    /// </summary>
+    void SetDesiredGain(string deviceId, float gainDb);
 
     /// <summary>
     /// Removes a device from the active set and clears its cached mapping and unmapped timer without
@@ -55,15 +73,17 @@ public interface IDeviceVolumeService : IDisposable
 }
 
 /// <summary>
-/// Background per-device volume scheduler. A dedicated worker thread snapshots the active devices,
-/// calls <see cref="IAudioSessionSource.Bind"/> for exactly those devices, applies each desired volume
-/// to every matching session, reads the first binding back, and disposes every binding at the end of
-/// the round. State mutations only take a short lock and signal an <see cref="AutoResetEvent"/>; the
-/// worker never holds that lock while calling into the session source or while raising events.
+/// Background per-device audio scheduler. A dedicated worker thread snapshots the active devices, calls
+/// <see cref="IAudioSessionSource.Bind"/> for exactly those devices, applies each desired gain and then
+/// each desired session volume to every matching binding, reads the first accepting binding back, and
+/// disposes every binding at the end of the round. State mutations only take a short lock and signal an
+/// <see cref="AutoResetEvent"/>; the worker never holds that lock while calling into the session source or
+/// while raising events.
 /// </summary>
 public sealed class DeviceVolumeService : IDeviceVolumeService
 {
     private const float VolumeEpsilon = 0.001f;
+    private const float GainEpsilon = 0.01f;
 
     private readonly object _gate = new();
     private readonly object _shutdownSync = new();
@@ -72,7 +92,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
     private readonly DeviceVolumeOptions _options;
     private readonly Action<string>? _log;
     private readonly int _scanIntervalMs;
-    private readonly Dictionary<string, float> _active = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DeviceAudioTarget> _active = new(StringComparer.Ordinal);
     private readonly Dictionary<string, AppliedState> _applied = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UnmappedState> _unmapped = new(StringComparer.Ordinal);
 
@@ -148,6 +168,24 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
     public void SetActiveDevices(IReadOnlyDictionary<string, float> desiredVolumes)
     {
         ArgumentNullException.ThrowIfNull(desiredVolumes);
+        var targets = new Dictionary<string, DeviceAudioTarget>(StringComparer.Ordinal);
+        foreach (var pair in desiredVolumes)
+        {
+            if (string.IsNullOrWhiteSpace(pair.Key))
+            {
+                continue;
+            }
+
+            targets[pair.Key] = new DeviceAudioTarget(pair.Value, 0f);
+        }
+
+        SetActiveDevices(targets);
+    }
+
+    /// <inheritdoc />
+    public void SetActiveDevices(IReadOnlyDictionary<string, DeviceAudioTarget> targets)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
         lock (_gate)
         {
             if (_disposed)
@@ -156,14 +194,14 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
             }
 
             _active.Clear();
-            foreach (var pair in desiredVolumes)
+            foreach (var pair in targets)
             {
-                if (string.IsNullOrWhiteSpace(pair.Key))
+                if (string.IsNullOrWhiteSpace(pair.Key) || pair.Value is null)
                 {
                     continue;
                 }
 
-                _active[pair.Key] = NormalizeVolume(pair.Value);
+                _active[pair.Key] = NormalizeTarget(pair.Value);
             }
 
             PruneInactiveState();
@@ -183,12 +221,34 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
                 return;
             }
 
-            if (!_active.TryGetValue(deviceId, out var current) || current == normalized)
+            if (!_active.TryGetValue(deviceId, out var current) || current.Volume == normalized)
             {
                 return;
             }
 
-            _active[deviceId] = normalized;
+            _active[deviceId] = current with { Volume = normalized };
+            _wake.Set();
+        }
+    }
+
+    /// <inheritdoc />
+    public void SetDesiredGain(string deviceId, float gainDb)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
+        var normalized = NormalizeGain(gainDb);
+        lock (_gate)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (!_active.TryGetValue(deviceId, out var current) || current.GainDb == normalized)
+            {
+                return;
+            }
+
+            _active[deviceId] = current with { GainDb = normalized };
             _wake.Set();
         }
     }
@@ -326,7 +386,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
 
     private void ScanOnce()
     {
-        Dictionary<string, float> desired;
+        Dictionary<string, DeviceAudioTarget> desired;
         lock (_gate)
         {
             if (_stop || _active.Count == 0)
@@ -334,7 +394,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
                 return;
             }
 
-            desired = new Dictionary<string, float>(_active, StringComparer.Ordinal);
+            desired = new Dictionary<string, DeviceAudioTarget>(_active, StringComparer.Ordinal);
         }
 
         IReadOnlyList<IAudioSessionBinding>? rawBindings = null;
@@ -390,19 +450,21 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
         }
 
         var combinedKey = BuildCombinedSessionKey(matching);
-        float target;
+        DeviceAudioTarget target;
         lock (_gate)
         {
-            if (_stop || !_active.TryGetValue(deviceId, out target))
+            if (_stop || !_active.TryGetValue(deviceId, out var current))
             {
                 return; // Removed while this scan was in flight; do not touch its sessions.
             }
 
+            target = current;
             if (_applied.TryGetValue(deviceId, out var applied)
                 && string.Equals(applied.CombinedSessionKey, combinedKey, StringComparison.Ordinal)
-                && Math.Abs(applied.TargetVolume - target) <= VolumeEpsilon)
+                && Math.Abs(applied.TargetVolume - current.Volume) <= VolumeEpsilon
+                && Math.Abs(applied.TargetGain - current.GainDb) <= GainEpsilon)
             {
-                // Same session set and same target as last time: this is where a manual Volume Mixer
+                // Same session set and same targets as last time: this is where a manual Volume Mixer
                 // change is preserved. Do not write, do not repeat the Mapped event.
                 _unmapped.Remove(deviceId);
                 return;
@@ -412,7 +474,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
         var readback = ApplyToBindings(deviceId, matching, target);
         if (!readback.HasValue)
         {
-            // Nothing accepted the write; leave the applied record untouched so the next scan retries.
+            // Nothing accepted both writes; leave the applied record untouched so the next scan retries.
             return;
         }
 
@@ -423,11 +485,16 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
                 return; // Removed while the write was in flight; RemoveDevice already cleared the state.
             }
 
-            _applied[deviceId] = new AppliedState(combinedKey, target);
+            _applied[deviceId] = new AppliedState(combinedKey, target.Volume, target.GainDb);
             _unmapped.Remove(deviceId);
         }
 
-        pending.Add(new DeviceVolumeEvent(deviceId, VolumeMapState.Mapped, readback.Value, null));
+        pending.Add(new DeviceVolumeEvent(
+            deviceId,
+            VolumeMapState.Mapped,
+            readback.Value.Volume,
+            null,
+            readback.Value.GainDb));
     }
 
     private void ProcessUnmapped(string deviceId, List<DeviceVolumeEvent> pending)
@@ -477,7 +544,10 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
         }
     }
 
-    private float? ApplyToBindings(string deviceId, List<IAudioSessionBinding> matching, float target)
+    private (float Volume, float GainDb)? ApplyToBindings(
+        string deviceId,
+        List<IAudioSessionBinding> matching,
+        DeviceAudioTarget target)
     {
         IAudioSessionBinding? primary = null;
         foreach (var binding in matching)
@@ -489,13 +559,27 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
 
             try
             {
-                binding.Volume = target;
-                primary ??= binding;
+                // Gain first: the endpoint gain is the riskier COM call, and a binding only counts as
+                // accepting the target when both writes succeed.
+                binding.GainDb = target.GainDb;
+            }
+            catch (Exception ex)
+            {
+                Log($"volume apply: gain write failed for device '{deviceId}': {ex.GetType().Name}: {ex.Message}");
+                continue;
+            }
+
+            try
+            {
+                binding.Volume = target.Volume;
             }
             catch (Exception ex)
             {
                 Log($"volume apply: write failed for device '{deviceId}': {ex.GetType().Name}: {ex.Message}");
+                continue;
             }
+
+            primary ??= binding;
         }
 
         if (primary is null)
@@ -504,18 +588,41 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
             return null;
         }
 
+        float readbackVolume;
         try
         {
-            // Read back the first session as the value actually in effect. A readback failure is logged
-            // and falls back to the target that was written (marking the device mapped so the scheduler
-            // does not repeatedly overwrite a session that may simply be unreadable).
-            return primary.Volume;
+            // Read back the first accepting session as the values actually in effect. A readback failure
+            // is logged and falls back to the target that was written (marking the device mapped so the
+            // scheduler does not repeatedly overwrite a session that may simply be unreadable).
+            readbackVolume = primary.Volume;
         }
         catch (Exception ex)
         {
             Log($"volume apply: readback failed for device '{deviceId}'; using the applied target: {ex.GetType().Name}: {ex.Message}");
-            return target;
+            readbackVolume = target.Volume;
         }
+
+        float readbackGain;
+        try
+        {
+            readbackGain = primary.GainDb;
+        }
+        catch (Exception ex)
+        {
+            Log($"volume apply: gain readback failed for device '{deviceId}'; using the applied target: {ex.GetType().Name}: {ex.Message}");
+            readbackGain = target.GainDb;
+        }
+
+        Log(string.Format(
+            CultureInfo.InvariantCulture,
+            "volume apply: device '{0}' target volume {1:0.###} gain {2:0.###} dB; readback volume {3:0.###} gain {4:0.###} dB",
+            deviceId,
+            target.Volume,
+            target.GainDb,
+            readbackVolume,
+            readbackGain));
+
+        return (readbackVolume, readbackGain);
     }
 
     private void Dispatch(List<DeviceVolumeEvent> pending)
@@ -653,6 +760,16 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
         return Math.Clamp(volume, 0f, 1f);
     }
 
+    private static float NormalizeGain(float gainDb)
+    {
+        return (float)AudioGain.Normalize(gainDb);
+    }
+
+    private static DeviceAudioTarget NormalizeTarget(DeviceAudioTarget target)
+    {
+        return new DeviceAudioTarget(NormalizeVolume(target.Volume), NormalizeGain(target.GainDb));
+    }
+
     private void Log(string message)
     {
         if (_log is null)
@@ -670,7 +787,7 @@ public sealed class DeviceVolumeService : IDeviceVolumeService
         }
     }
 
-    private sealed record AppliedState(string CombinedSessionKey, float TargetVolume);
+    private sealed record AppliedState(string CombinedSessionKey, float TargetVolume, float TargetGain);
 
     private sealed record UnmappedState(long StartedAt, bool Warned);
 }

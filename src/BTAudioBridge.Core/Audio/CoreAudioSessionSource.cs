@@ -13,11 +13,15 @@ namespace BTAudioBridge.Core.Audio;
 /// </summary>
 /// <remarks>
 /// <para>
-/// No COM object is cached between calls: each <see cref="Bind"/> creates and disposes its own
+/// No COM object is cached between calls: each <see cref="Bind"/> creates its own
 /// <see cref="MMDeviceEnumerator"/>, render endpoint wrappers, session collection, capture endpoint
-/// wrappers and connectors. The returned <see cref="CoreAudioSessionBinding"/> owns only the session and
-/// simple audio volume wrappers; hardware probing confirmed those stay usable after the render and
-/// capture endpoint wrappers are released, so no parent object is retained.
+/// wrappers and connectors, and disposes them before returning except for each capture endpoint
+/// transferred to a returned binding. The returned <see cref="CoreAudioSessionBinding"/> owns the
+/// session and simple audio volume wrappers and the matched capture endpoint (kept alive for endpoint
+/// gain writes until the binding is disposed); hardware probing confirmed the session wrappers stay
+/// usable after the render endpoint and session collection are released. The capture endpoint is handed
+/// to the binding only on the mapping success path; every failure path still disposes it during the
+/// scan.
 /// </para>
 /// <para>
 /// A single broken session or endpoint never aborts a scan: the failure is reported through the optional
@@ -60,7 +64,9 @@ public sealed class CoreAudioSessionSource : IAudioSessionSource
     /// from that GUID can be opened, its first topology connector's <c>ConnectedToDeviceId</c> ends with a
     /// requested device id (ordinal, case-insensitive), and its simple audio volume can be obtained. When
     /// more than one requested id matches, the longest id wins. <see cref="IAudioSessionBinding.DeviceId"/>
-    /// is the exact requested string, so callers can group bindings by their own keys.
+    /// is the exact requested string, so callers can group bindings by their own keys. Each returned
+    /// binding owns its capture endpoint, whose ownership is transferred on the mapping success path; the
+    /// caller owns the returned bindings and must dispose every one of them.
     /// Per-session and per-endpoint failures are logged and skipped; a failed scan returns whatever was
     /// mapped so far rather than throwing. Throws <see cref="ObjectDisposedException"/> after disposal.
     /// </remarks>
@@ -136,10 +142,12 @@ public sealed class CoreAudioSessionSource : IAudioSessionSource
 
     /// <inheritdoc />
     /// <remarks>
-    /// The source keeps no long-lived COM objects, so there is nothing to release; every wrapper created
-    /// by <see cref="Bind"/> is released before that call returns. Disposal is idempotent and only makes
-    /// future <see cref="Bind"/> calls throw <see cref="ObjectDisposedException"/>. It does not cancel a
-    /// scan that is already running; callers must not dispose the source while another thread is binding.
+    /// The source keeps no long-lived COM objects, so there is nothing to release; wrappers created by
+    /// <see cref="Bind"/> are released before that call returns, except for the capture endpoint
+    /// transferred to each returned binding, which the binding releases in its own <c>Dispose</c>.
+    /// Disposal is idempotent and only makes future <see cref="Bind"/> calls throw
+    /// <see cref="ObjectDisposedException"/>. It does not cancel a scan that is already running; callers
+    /// must not dispose the source while another thread is binding.
     /// </remarks>
     public void Dispose()
     {
@@ -158,6 +166,7 @@ public sealed class CoreAudioSessionSource : IAudioSessionSource
         AudioSessionControl? session = null;
         SimpleAudioVolume? volume = null;
         var keepSession = false;
+        var keepCaptureEndpoint = false;
         try
         {
             session = sessions[sessionIndex];
@@ -230,9 +239,19 @@ public sealed class CoreAudioSessionSource : IAudioSessionSource
                 try
                 {
                     volume = session.SimpleAudioVolume;
-                    var binding = new CoreAudioSessionBinding(requestedDeviceId, sessionId, session, volume);
+                    var binding = new CoreAudioSessionBinding(
+                        requestedDeviceId,
+                        sessionId,
+                        captureEndpointId,
+                        captureEndpoint,
+                        session,
+                        volume);
                     bindings.Add(binding);
                     keepSession = true;
+
+                    // The capture endpoint now belongs to the binding: it is kept alive for gain writes and
+                    // released when the binding is disposed, so the scan must not release it here.
+                    keepCaptureEndpoint = true;
                     ReportOnce(
                         pendingLogs,
                         MappedKeyPrefix,
@@ -250,7 +269,10 @@ public sealed class CoreAudioSessionSource : IAudioSessionSource
             }
             finally
             {
-                DisposeQuietly(captureEndpoint, pendingLogs, $"capture endpoint for session '{sessionId}'");
+                if (!keepCaptureEndpoint)
+                {
+                    DisposeQuietly(captureEndpoint, pendingLogs, $"capture endpoint for session '{sessionId}'");
+                }
             }
         }
         catch (Exception ex)

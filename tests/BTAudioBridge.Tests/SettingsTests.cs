@@ -59,6 +59,120 @@ public static class SettingsTests
             Assert.Near(0.4f, reloaded.GetVolume("redmi"), 0.0001f);
         });
 
+        t.Add("settings.gains-default-and-set", () =>
+        {
+            var s = new AppSettings();
+            Assert.Equal(0d, s.GetGain("redmi")); // Missing device id means 0 dB.
+            Assert.Equal(0, s.Gains.Count);
+
+            s.SetGain("redmi", 8.3d);
+            Assert.Equal(8.5d, s.GetGain("redmi"));
+            Assert.Equal(8.5d, s.Gains["redmi"]);
+
+            s.SetGain("redmi", 8.5d);
+            Assert.Equal(8.5d, s.GetGain("redmi"));
+
+            s.SetGain("high", 24.7d);
+            Assert.Equal(24d, s.GetGain("high"));
+
+            s.SetGain("low", -1d);
+            Assert.Equal(0d, s.GetGain("low"));
+
+            s.SetGain("nan", double.NaN);
+            Assert.Equal(0d, s.GetGain("nan"));
+
+            s.SetGain("infinity", double.PositiveInfinity);
+            Assert.Equal(0d, s.GetGain("infinity"));
+
+            Assert.Equal(0d, s.GetGain("unknown"));
+        });
+
+        t.Add("settings.normalize-gains", () =>
+        {
+            var s = new AppSettings { Gains = null! };
+            s.Normalize();
+            Assert.NotNull(s.Gains);
+            Assert.Equal(0, s.Gains.Count);
+
+            s.Gains["nan"] = double.NaN;
+            s.Gains["infinity"] = double.NegativeInfinity;
+            s.Gains["high"] = 99d;
+            s.Gains["low"] = -5d;
+            s.Gains["round"] = 7.3d;
+            s.Normalize();
+
+            Assert.Equal(0d, s.Gains["nan"]);
+            Assert.Equal(0d, s.Gains["infinity"]);
+            Assert.Equal(24d, s.Gains["high"]);
+            Assert.Equal(0d, s.Gains["low"]);
+            Assert.Equal(7.5d, s.Gains["round"]);
+            Assert.Equal(7.5d, s.GetGain("round"));
+        });
+
+        t.Add("settings.store-gains-roundtrip", () =>
+        {
+            using var dir = new TestTempDir();
+            var store = new JsonSettingsStore(dir.Path);
+            store.Current.SetGain("redmi", 8.3d);
+            store.Save();
+
+            var json = File.ReadAllText(store.FilePath);
+            Assert.Contains("\"gains\"", json);
+            Assert.Contains("\"schemaVersion\": 1", json); // schemaVersion stays 1
+
+            var reloaded = new JsonSettingsStore(dir.Path);
+            Assert.Equal(8.5d, reloaded.Current.GetGain("redmi"));
+            Assert.Equal(1, reloaded.Current.SchemaVersion);
+        });
+
+        t.Add("settings.store-legacy-without-gains-loads", () =>
+        {
+            using var dir = new TestTempDir();
+            var logs = new List<string>();
+            var store = new JsonSettingsStore(dir.Path);
+            File.WriteAllText(
+                store.FilePath,
+                "{\"schemaVersion\":1,\"startWithWindows\":true,\"autoConnectDisabledIds\":[],"
+                + "\"volumes\":{\"redmi\":0.4}}");
+
+            var reloaded = new JsonSettingsStore(dir.Path, logs.Add);
+            Assert.Equal(0, logs.Count);
+            Assert.Equal(1, reloaded.Current.SchemaVersion);
+            Assert.NotNull(reloaded.Current.Gains);
+            Assert.Equal(0, reloaded.Current.Gains.Count);
+            Assert.Equal(0d, reloaded.Current.GetGain("redmi"));
+            Assert.Near(0.4f, reloaded.Current.GetVolume("redmi"), 0.0001f);
+        });
+
+        t.Add("settings.store-null-gains-normalized", () =>
+        {
+            using var dir = new TestTempDir();
+            var store = new JsonSettingsStore(dir.Path);
+            File.WriteAllText(
+                store.FilePath,
+                "{\"schemaVersion\":1,\"startWithWindows\":true,\"autoConnectDisabledIds\":[],"
+                + "\"volumes\":{},\"gains\":null}");
+
+            var reloaded = new JsonSettingsStore(dir.Path);
+            Assert.NotNull(reloaded.Current.Gains);
+            Assert.Equal(0, reloaded.Current.Gains.Count);
+            Assert.Equal(0d, reloaded.Current.GetGain("redmi"));
+        });
+
+        t.Add("settings.load-normalizes-gains", () =>
+        {
+            using var dir = new TestTempDir();
+            var store = new JsonSettingsStore(dir.Path);
+            File.WriteAllText(
+                store.FilePath,
+                "{\"schemaVersion\":1,\"gains\":{\"redmi\":24.7,\"low\":-3,\"step\":7.3}}");
+
+            var reloaded = new JsonSettingsStore(dir.Path).Current;
+            Assert.Equal(24d, reloaded.GetGain("redmi"));
+            Assert.Equal(0d, reloaded.GetGain("low"));
+            Assert.Equal(7.5d, reloaded.GetGain("step"));
+        });
+
         t.Add("settings.store-corrupt-falls-back", () =>
         {
             using var dir = new TestTempDir();

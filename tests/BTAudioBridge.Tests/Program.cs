@@ -14,6 +14,7 @@ internal static class Program
         var runner = new TestRunner();
         SmokeTests.Register(runner);
         SettingsTests.Register(runner);
+        AudioGainTests.Register(runner);
         StartupManagerTests.Register(runner);
         SessionIdentifierParserTests.Register(runner);
         AudioDeviceMatcherTests.Register(runner);
