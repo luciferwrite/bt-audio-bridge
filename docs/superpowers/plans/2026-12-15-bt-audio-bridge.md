@@ -919,15 +919,15 @@ git commit -m "feat: build settings window with per-device volume and auto-conne
 - `README.md`：简介、系统要求、安装、使用、行为规则、设置/日志位置、已知限制（已连接但无声→↻；手机音量键/绝对音量；需先配对、手机解锁；输出跟随默认；未签名 SmartScreen；多设备真机范围）、从源码构建（.NET 10 SDK；本地 `.tools` 说明）、测试、许可/致谢。
 - `LICENSE`：MIT（项目）。`THIRD_PARTY_NOTICES.md`：BTAudioSink（MIT，Copyright (c) 2026 HB）、AudioPlaybackConnector2（MIT，取其 LICENSE 版权行）、NAudio（MIT，Copyright Mark Heath）及各自许可文本；说明只复用/改编了哪些部分。
 
-- [ ] **Step 1: 写发布与安装脚本**
+- [x] **Step 1: 写发布与安装脚本**
 
 按接口实现；`publish.ps1` 校验自包含产物包含 `BTAudioBridge.exe`、`Assets/app.ico`、NAudio dll、运行时；生成 zip 并列出条目。安装脚本用 `-LiteralPath`/引号处理中文路径与空格。卸载脚本不删除用户设置（除非 `-PurgeData`）。
 
-- [ ] **Step 2: 写 README/许可**
+- [x] **Step 2: 写 README/许可**
 
 README 的命令、路径与实际产物一致；不要写未验证的“已支持”声称；真机验证结果在 Task 12 完成后补入；已知限制与设计一致。THIRD_PARTY_NOTICES 完整可读。
 
-- [ ] **Step 3: 验证打包与安装/卸载**
+- [x] **Step 3: 验证打包与安装/卸载**
 
 ```powershell
 pwsh -NoProfile -File scripts/publish.ps1
@@ -944,7 +944,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File dist\scripts\install.ps1
 
 Expected: 每一步退出码 0；zip 包含完整发布物；安装后应用运行、卸载后清理干净且设置保留；重复安装可用。真实桌面/开始菜单图标目视检查。
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add scripts Install.cmd Uninstall.cmd README.md LICENSE THIRD_PARTY_NOTICES.md
