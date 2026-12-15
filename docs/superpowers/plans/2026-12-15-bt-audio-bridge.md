@@ -1,4 +1,4 @@
-# 蓝牙声桥（BTAudioBridge）实施计划
+﻿# 蓝牙声桥（BTAudioBridge）实施计划
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -568,7 +568,7 @@ git commit -m "feat: add per-device loopback volume service with retry and warni
 - Produces: `CoreAudioSessionSource(Action<string>? log = null) : IAudioSessionSource`；`CoreAudioSessionBinding : IAudioSessionBinding`；探针命令 `--list`、`--set-volume <设备名子串> <百分比>`（设置→读回→恢复）。
 - Consumes: NAudio 3.3.0 API（`MMDeviceEnumerator`、`MMDevice.AudioSessionManager.Sessions`、`AudioSessionControl.GetSessionIdentifier`（属性）、`.SimpleAudioVolume`、`MMDevice.DeviceTopology.GetConnector(0).ConnectedToDeviceId`）；`SessionIdentifierParser`/`AudioDeviceMatcher`；WinRT `AudioPlaybackConnection.GetDeviceSelector` 枚举设备。
 
-- [ ] **Step 1: 实现 CoreAudioSessionSource**
+- [x] **Step 1: 实现 CoreAudioSessionSource**
 
 `Bind(deviceIds)`：空集合直接返回空；`using var enumerator = new MMDeviceEnumerator()`；枚举所有活动 Render 端点；对每个端点枚举会话；对每个会话：
 1. 读 `session.GetSessionIdentifier`；`SessionIdentifierParser.TryGetCaptureEndpointGuid` 失败则跳过（普通应用/服务会话）。
@@ -578,7 +578,7 @@ git commit -m "feat: add per-device loopback volume service with retry and warni
 5. 捕获 `CoreAudioException`/`COMException` 等 per-session 异常；不能因为一个坏会话中断整轮扫描。记录非致命日志。
 6. `Bind` 返回的 binding 生命周期由调用方负责；`Dispose` 释放 `SimpleAudioVolume` 与 `AudioSessionControl`。不要释放仍在被 binding 使用的父对象。若发现 NAudio 包装器依赖父对象，则保持必要的父对象引用到 binding 释放（以真机探针为准）。
 
-- [ ] **Step 2: 写 AudioProbe 并运行真实映射**
+- [x] **Step 2: 写 AudioProbe 并运行真实映射**
 
 `AudioProbe` 引用 Core；`--list` 打印 A2DP 设备（经 WinRT 枚举）、各活动 Render 端点/会话标识、解析到的捕获端点/拓扑匹配结果；`--set-volume <substr> <percent>` 找到名字含子串的 A2DP 设备，调用 `CoreAudioSessionSource.Bind(new[]{id})`，打印初始音量，设置目标百分比，等待 200ms 读回，恢复原值并读回；应用或读回失败返回非零。所有输出带设备名/会话 GUID，方便写进验证报告。
 
@@ -593,7 +593,7 @@ pwsh -NoProfile -File scripts/run-probe.ps1 --set-volume REDMI 25
 
 Expected: `--list` 不崩溃，能看到 `AIN's REDMI K80 Pro` 及 6 个本机会话，其中非 A2DP 会话的取捕获端点失败被跳过；`--set-volume` 输出 `matched=1`、`1.000 -> 0.250 -> readback 0.250 -> restored 1.000`，退出码 0。
 
-- [ ] **Step 3: 提交**
+- [x] **Step 3: 提交**
 
 ```bash
 git add src/BTAudioBridge.Core/Audio tools/AudioProbe BTAudioBridge.slnx
@@ -815,7 +815,7 @@ git commit -m "feat: add device row view model and auto-connect coordinator"
 `App.OnStartup`：
 1. 处理 `--exit`/单实例（如上）。
 2. `AppLog.Initialize(%APPDATA%\BTAudioBridge)`；读 settings（`new JsonSettingsStore(%APPDATA%\BTAudioBridge, AppLog.Write)`）；创建 `StartupManager(new RegistryStore(AppLog.Write), "\"<Environment.ProcessPath>\" --minimized")`；`var effective = startup.Reconcile(settings.Current.StartWithWindows)`；若 effective != settings.Current.StartWithWindows，则写回并保存；记录实际自启状态。
-3. 创建 `AudioSinkService`、`DeviceVolumeService(new CoreAudioSessionSource())`、`DeviceCoordinator(..., new WpfDispatcher(Dispatcher), log: AppLog.Write)`；创建 MainWindow（占位）并隐藏（初始不 Show）；创建 TrayIcon；订阅 coordinator.PropertyChanged 更新托盘；`coordinator.Start()`。
+3. 创建 `AudioSinkService`、`DeviceVolumeService(new CoreAudioSessionSource(AppLog.Write))`、`DeviceCoordinator(..., new WpfDispatcher(Dispatcher), log: AppLog.Write)`；创建 MainWindow（占位）并隐藏（初始不 Show）；创建 TrayIcon；订阅 coordinator.PropertyChanged 更新托盘；`coordinator.Start()`。
 4. `--minimized` 不显示窗口；否则 `ShowSettings()`。窗口图标/标题；任务栏仅在显示时出现。
 5. 退出：`ExitApp()` 置 `_exiting=true`，`await coordinator.ShutdownAsync()`，`tray.Dispose()`，`window.AllowClose()`/Close，`settings.Save()`，`AppLog.Write`，释放 mutex/事件，`Shutdown()`。`OnExit` 兜底释放。`--exit` 助手等待 Mutex 释放（参考 BTAudioSink 的 `RequestRunningInstanceExit`；不启用 Mica 相关逻辑）。
 6. 窗口关闭/最小化：`MainWindow` 的 `Closing` 在未允许关闭时 `e.Cancel=true` 并隐藏；`StateChanged` 为 Minimized 时隐藏到托盘（`ShowInTaskbar=false`）；`ShowSettings()` 时 `ShowInTaskbar=true`、Show、WindowState=Normal、Activate。
