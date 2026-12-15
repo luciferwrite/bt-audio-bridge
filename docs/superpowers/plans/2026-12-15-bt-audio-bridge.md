@@ -15,7 +15,7 @@
 - 目标机器：Windows 11 x64（实测 26300），Intel 蓝牙；红米 K80 Pro（澎湃 OS 4）已配对，小米 13（澎湃 OS 3）为第二台验证源。产品名“蓝牙声桥”，exe `BTAudioBridge.exe`。
 - 目标框架 `net10.0-windows10.0.19041.0`；构建用 `.NET 10 SDK`（本机 `.tools/dotnet/dotnet.exe` 10.0.405）；`ImplicitUsings` 必须关闭；`Nullable` 开启；WPF + WinForms 同时引用。
 - 运行依赖只允许 `NAudio.Wasapi 3.3.0`（传递 `NAudio.Core 3.3.0`、`System.Numerics.Tensors 9.0.0`）与框架；测试不引入 xUnit/MSTest；其余功能用 BCL + WinRT + WinForms。
-- 本机沙箱的 .NET/curl 有 Schannel TLS 问题：构建脚本若发现 `..\..\.tools\NuGet.Config` 与 `..\..\.tools\dotnet\dotnet.exe`，必须使用本地 SDK、本地 NuGet 源和 `.tools` 下的 `NUGET_PACKAGES`/`APPDATA`/`LOCALAPPDATA`/`DOTNET_CLI_HOME`；普通环境回退到 PATH 上的 `dotnet` 与 nuget.org。`.tools` 不提交。
+- 本机沙箱的 .NET/curl 有 Schannel TLS 问题：构建脚本必须通过祖先目录搜索（或 `BTAUDIO_TOOLS`）找到 `.tools`，使用本地 SDK、本地 NuGet 源和 `.tools` 下的 `NUGET_PACKAGES`/`APPDATA`/`LOCALAPPDATA`/`DOTNET_CLI_HOME`；普通环境回退到 PATH 上的 `dotnet` 与 nuget.org。`.tools` 不提交。
 - 只读/临时探针的结果（`%b{GUID}` 映射、1.0→0.25→读回 0.25、红米设备 ID 后缀匹配）已经验证，不要重新发明算法；沿用 `SessionIdentifierParser` / `AudioDeviceMatcher` / `CoreAudioSessionSource` 的设计。
 - 用户已确认的行为：自动连接默认开；手动断开只在本次运行生效，重启后恢复自动连接；每台设备独立连接/断开；逐设备音量是电脑侧每设备回环会话音量，不影响系统总音量；开机自启默认开；关闭窗口/最小化到托盘；真实重启验证已获同意；小米 13 可用于双设备真机验证。
 - 设置默认：`StartWithWindows=true`、自动连接默认开（存禁用列表）、新设备音量 100%。手动断开/全部断开规则以 spec §7.5 为准。
@@ -66,7 +66,7 @@ bt-audio-bridge/
 ├─ README.md、LICENSE、THIRD_PARTY_NOTICES.md
 ```
 
-**测试入口约定：** `tests/BTAudioBridge.Tests` 是一个普通控制台程序。`Program.Main` 聚合各 `*Tests.Register(runner)`；`TestRunner.Add(name, Func<Task>)` / `Add(name, Action)`；`Assert.True/False/Equal<T>/SequenceEqual<T>/Contains/Near/Null/NotNull/Throws<T>`；`--filter <substring>` 或位置参数过滤测试名。输出 `PASS name` / `FAIL name: reason`，最后 `N passed, M failed`；有失败返回 1。测试辅助：`WaitUntilAsync(Func<bool>, TimeSpan? timeout=null, string? label=null)`（默认 2 秒、10 ms 轮询）、`TestTempDir`（临时目录 + Dispose 清理）、`TestIds`（真实红米 ID 常量）。
+**测试入口约定：** `tests/BTAudioBridge.Tests` 是一个普通控制台程序。`Program.Main` 聚合各 `*Tests.Register(runner)`；`TestRunner.Add(name, Func<Task>)` / `Add(name, Action)`；`Assert.True/False/Equal<T>/SequenceEqual<T>/Contains/Near/Null/NotNull/Throws<T>`；`--filter <substring>` 或位置参数过滤测试名。输出 `PASS name` / `FAIL name: reason`，最后 `N passed, M failed`；有失败或过滤没有命中任何测试时返回 1（避免拼写错误静默通过）。测试辅助：`WaitUntilAsync(Func<bool>, TimeSpan? timeout=null, string? label=null)`（默认 2 秒、10 ms 轮询）、`TestTempDir`（临时目录 + Dispose 清理）、`TestIds`（真实红米 ID 常量）。
 
 **构建/验证命令约定：**
 
@@ -77,6 +77,8 @@ pwsh -NoProfile -File scripts/test.ps1
 ```
 
 `scripts/build.ps1` 解析仓外 `.tools`（若存在）并设置 `DOTNET_ROOT`、`DOTNET_CLI_HOME`、`NUGET_PACKAGES`、`APPDATA`、`LOCALAPPDATA`，用 `.tools/NuGet.Config` 还原；构建解决方案。`scripts/test.ps1` 先构建，再 `dotnet run --project tests/BTAudioBridge.Tests -c Release --no-build -- [filter]`。两步脚本都传播非零退出码。
+
+> 本机执行环境说明（2026-12-15）：无 PowerShell 7；用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/...`（脚本保持 PS 5.1/7 兼容）。MSBuild/restore 需 `-m:1`，build 另需 `-p:UseSharedCompilation=false`；`build.ps1` 已内置。`.tools` 通过祖先目录搜索或 `BTAUDIO_TOOLS` 定位（worktree 嵌套；普通 clone 回退 PATH `dotnet`）。
 
 ---
 
@@ -95,7 +97,7 @@ pwsh -NoProfile -File scripts/test.ps1
 **Interfaces:**
 - Produces: `BTAudioBridge.Core.Models.DeviceStatus`（`Disconnected, Connected, Connecting, ConnectFailed, Reconnecting, ReconnectFailed, BluetoothNotConnected, Removed, DisconnectFailed, Waiting, ManualDisconnected, Unsupported`）、`ConnectionStateChange(string DeviceId, bool IsConnected, DeviceStatus Status, string? Detail)`、`BluetoothLinkState { Linked, NotLinked, Unknown }`；`TestRunner` / `Assert`；构建与测试命令。
 
-- [ ] **Step 1: 创建 Core / Tests 工程与解决方案**
+- [x] **Step 1: 创建 Core / Tests 工程与解决方案**
 
 `BTAudioBridge.Core.csproj`：
 
@@ -115,7 +117,7 @@ pwsh -NoProfile -File scripts/test.ps1
 
 `BTAudioBridge.Tests.csproj` 同样目标框架 + `ImplicitUsings=disable` + `OutputType=Exe` + `ProjectReference ../src/BTAudioBridge.Core/BTAudioBridge.Core.csproj`。`BTAudioBridge.slnx` 包含这两个工程（App 工程在 Task 9 加入）。Models 三个文件按上面 Interfaces 的内容创建，全部 `namespace BTAudioBridge.Core.Models;`。
 
-- [ ] **Step 2: 写测试运行器、断言、冒烟测试**
+- [x] **Step 2: 写测试运行器、断言、冒烟测试**
 
 `TestRunner.cs` 负责收集、过滤、串行运行、打印、返回退出码。`Assert.cs` 实现 `True/False/Equal<T>/SequenceEqual<T>/Contains/Near(float,float,float)/Null/NotNull/Throws<T>`；失败抛 `AssertException`，消息带期望/实际值。`Program.cs` 注册 `SmokeTests.Register(runner)` 后 `await runner.RunAsync(args.FirstOrDefault(a => !a.StartsWith("--")))`。`SmokeTests.cs`：
 
@@ -133,7 +135,7 @@ public static void Register(TestRunner t)
 }
 ```
 
-- [ ] **Step 3: 写 build/test 脚本并跑通**
+- [x] **Step 3: 写 build/test 脚本并跑通**
 
 `scripts/build.ps1`、`scripts/test.ps1` 按“构建/验证命令约定”实现；`test.ps1` 支持 `-Filter`（可选）与 `-Configuration Release`（默认 Release）。两个脚本在项目目录不存在/restore 失败时必须打印清晰错误并以非零退出。
 
@@ -141,7 +143,7 @@ Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter smoke`
 
 Expected: 编译成功；输出 `PASS smoke.runner`、`1 passed, 0 failed`；退出码 0。
 
-- [ ] **Step 4: 提交**
+- [x] **Step 4: 提交**
 
 ```bash
 git add BTAudioBridge.slnx src tests scripts
