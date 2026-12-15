@@ -8,7 +8,8 @@ param(
 
 # Installs BTAudioBridge from the package root (the parent of this script's folder) into
 # %LOCALAPPDATA%\Programs\BTAudioBridge, creates the Start Menu and Desktop shortcuts and starts the
-# installed app. Run it through Install.cmd in the extracted package, or directly:
+# installed app detached from the installer console. Run it through Install.cmd in the extracted
+# package, or directly:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 #
 # Behaviour:
@@ -29,8 +30,14 @@ param(
 #     (or no settings exist yet) and Startup Apps has not disabled the entry; it never overrides an
 #     explicit "off" or a system disable. The app then agrees with that state on first launch.
 #   * The installed app is started without --minimized so the settings window opens once; later
-#     logons use --minimized via the Run entry. A failed copy/shortcut/launch is reported clearly and
-#     exits non-zero.
+#     logons use --minimized via the Run entry. It is launched through the Windows shell
+#     (Start-Process / ShellExecute), NOT as a child attached to this installer's console: a
+#     normal-integrity run showed the app being terminated when the installer console window closed,
+#     with no clean-exit log and no crash event. Shell-launched apps are detached from that console, so
+#     the tray app keeps running after Install.cmd's window closes. Start-Process -PassThru still gives
+#     a PID for the immediate-exit check; a failed copy/shortcut/launch is reported clearly and exits
+#     non-zero. Normal-integrity launch/console-close persistence needs a user retest after reinstall
+#     (low-integrity sandboxes cannot run ShellExecute; see -NoLaunch below).
 #
 # Testing switches (not needed for normal use; see README "脚本测试开关"):
 #   -InstallDir <path>  install to another directory instead of %LOCALAPPDATA%\Programs\BTAudioBridge
@@ -38,13 +45,14 @@ param(
 #                       package root itself or a foreign non-empty directory)
 #   -NoShortcuts        do not create the Start Menu / Desktop shortcuts
 #   -NoStartup          do not pre-write HKCU Run (the launched app still reconciles startup itself)
-#   -NoLaunch           do not start the installed app (copy/shortcuts/startup entry only)
+#   -NoLaunch           do not start the installed app (copy/shortcuts/startup entry only); use this in
+#                       low-integrity/automation runs where ShellExecute may hang
 #
-# Note for automation: the launched tray app is a normal child process, so on Windows PowerShell 5.1
-# it inherits the installer's handles. Direct invocation returns normally, but if the installer's
-# output is captured through a pipeline and the app is left running, that pipe can stay open until the
-# app exits. Scripted installs can pass -NoLaunch and start the app separately, or stop the app with
-# `--exit` after the install step.
+# Note for automation: with the shell launch the tray app no longer inherits the installer's handles, so
+# capturing the installer's output (pipeline, CI log, redirect) is not held open by the app. In
+# low-integrity/restricted environments ShellExecute itself can hang, so sandbox/automation installs
+# should pass -NoLaunch and start the app separately (or use the installed shortcuts); -NoLaunch only
+# skips the launch and keeps copying, shortcuts and the startup entry unchanged.
 #
 # The file must stay UTF-8 with BOM: Windows PowerShell 5.1 reads BOM-less scripts as ANSI and would
 # mis-decode the Chinese literals (shortcut name and messages).
@@ -511,24 +519,19 @@ function New-AppShortcut {
 function Start-InstalledApp {
     param([string]$ExePath, [string]$WorkingDirectory, [int]$VerifyMs = 2500)
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $ExePath
-    $psi.Arguments = ''
-    $psi.UseShellExecute = $false
-    $psi.WorkingDirectory = $WorkingDirectory
-    # Redirect the child's stdin/stdout/stderr. Without this the long-lived tray app inherits this
-    # script's stdout/stderr handles, so a caller that captures the installer's output (a pipeline, CI
-    # log, `Install.cmd > log`) would not see end-of-output until the app exits. The app is a WinExe and
-    # never uses these handles; this is the same approach as scripts/smoke.ps1.
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-
     $process = $null
     try {
-        # Process.Start with UseShellExecute=false gives an exact process handle and avoids the
-        # ShellExecute hangs seen for workspace binaries in restricted environments.
-        $process = [System.Diagnostics.Process]::Start($psi)
+        # Launch through the Windows shell (Start-Process = ShellExecute; no redirected handles and no
+        # UseShellExecute=false). A CreateProcess child stayed attached to the installer's console and
+        # was terminated when that console/window closed (normal-integrity finding: the tray app
+        # vanished with no 应用已退出 log and no crash event). ShellExecute detaches it from the
+        # installer console, so closing Install.cmd's window leaves the tray app running. -PassThru
+        # still returns a process object for the PID and the immediate-exit check below.
+        $process = Start-Process -FilePath $ExePath -WorkingDirectory $WorkingDirectory -PassThru -ErrorAction Stop
+        if ($null -eq $process) {
+            return [pscustomobject]@{ Ok = $false; Pid = $null; Error = 'Start-Process 未返回进程对象，无法确认应用已启动' }
+        }
+
         $exited = $process.WaitForExit($VerifyMs)
         if ($exited) {
             return [pscustomobject]@{ Ok = $false; Pid = $process.Id; Error = "应用启动后立即退出（退出码 $($process.ExitCode)）" }
@@ -545,7 +548,7 @@ function Start-InstalledApp {
                 $process.Dispose()
             }
             catch {
-                # Best-effort; the launched app keeps running.
+                # Best-effort; the shell-launched app keeps running independently of this process.
             }
         }
     }
@@ -810,7 +813,9 @@ else {
     }
 }
 
-# 5. Launch the installed app without --minimized so the settings window opens once.
+# 5. Launch the installed app without --minimized so the settings window opens once. Start-Process
+#    (ShellExecute) starts it detached from this installer console, so it survives Install.cmd's
+#    window closing; -NoLaunch skips only this step (shell/automation runs where ShellExecute may hang).
 $launchSummary = ''
 if ($NoLaunch) {
     Write-Step '跳过启动应用（-NoLaunch）。'
@@ -820,12 +825,12 @@ else {
     Write-Step "正在启动：$targetExe"
     $launch = Start-InstalledApp -ExePath $targetExe -WorkingDirectory $targetDir -VerifyMs 2500
     if (-not $launch.Ok) {
-        Add-Error "启动安装后的应用失败：$($launch.Error)。请手动运行 $targetExe 并检查 %APPDATA%\BTAudioBridge\app.log。"
+        Add-Error "启动安装后的应用失败：$($launch.Error)。请手动运行 $targetExe（或开始菜单/桌面快捷方式），并检查 %APPDATA%\BTAudioBridge\app.log。"
         $launchSummary = '启动失败'
     }
     else {
-        Write-Step "应用已启动（PID $($launch.Pid)）。"
-        $launchSummary = "已启动（PID $($launch.Pid)）"
+        Write-Step "应用已启动（PID $($launch.Pid)，已与安装器控制台分离）。"
+        $launchSummary = "已启动（PID $($launch.Pid)，独立于安装器控制台）"
     }
 }
 
@@ -863,5 +868,10 @@ if ($script:Errors.Count -gt 0) {
 
 Write-Step '安装成功。'
 Write-Step '设置与日志位于 %APPDATA%\BTAudioBridge，不会随安装/卸载删除。'
-Write-Step '提示：关闭设置窗口后应用仍在托盘运行；从托盘菜单“退出”才会真正退出。'
+if ($NoLaunch) {
+    Write-Step "提示：已按 -NoLaunch 跳过启动；请手动运行 $targetExe（或开始菜单/桌面快捷方式）启动。"
+}
+else {
+    Write-Step '提示：现在可以关闭安装器窗口；应用已与安装器控制台分离，会继续在托盘运行。关闭设置窗口也只隐藏到托盘，从托盘菜单“退出”才会真正退出。'
+}
 exit 0

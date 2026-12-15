@@ -22,13 +22,12 @@
 | 自动化单元测试 | ✅ 已验证 | `scripts\test.ps1`：**67 通过 / 0 失败**（设置、会话标识解析、设备匹配、逐设备音量、自动连接协调、级联恢复/手动断开、启动注册、日志等；不依赖手机） |
 | 生命周期 smoke | ⚠️ 沙箱部分验证 | 低完整性沙箱中 **23 通过 / 0 失败 / 2 跳过**：`--minimized`、单实例、显示/隐藏窗口、`--exit`（含 10 秒超时返回 2）、正常启动、进程退出均通过；跳过的 2 项是无法写 `%APPDATA%` 与 HKCU 的 `app.log`/`settings.json` 与开机自启检查。正常完整性终端下应重跑以覆盖这两项 |
 | 发布包 | ✅ 已验证 | `scripts\publish.ps1` 生成自包含 win-x64 包：284 个文件、约 181 MB；zip 约 72 MB，包含 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README.md`；exe 可启动并显示设置窗口 |
-| 安装/卸载脚本 | ⚠️ 沙箱部分验证 | 用 `-InstallDir` 安装到工作区内测试目录，配合 `-NoShortcuts -NoStartup` 验证了：复制（含随包文档）、启动、重复安装（先 `--exit` 停旧实例）、进程退出、卸载删除安装目录、保留/`-PurgeData` 删除数据目录、安全拒绝（外来非空目录/文件/源码目录/发布包/包根自身/非安装目录/非应用数据目录）、`Install.cmd`/`Uninstall.cmd` 包装。**默认安装**（`%LOCALAPPDATA%`、开始菜单/桌面快捷方式、HKCU Run）与默认卸载未在沙箱验证 |
+| 安装/卸载脚本 | ⚠️ 沙箱部分验证 | 沙箱用 `-InstallDir` + `-NoLaunch -NoShortcuts -NoStartup` 验证了：复制（含随包文档）、运行中实例先 `--exit` 停旧实例、卸载删除安装目录、保留/`-PurgeData` 删除数据目录、目标/数据守卫（外来非空目录/文件/源码目录/发布包/包根自身/非安装目录/非应用数据目录）、`Install.cmd`/`Uninstall.cmd` 包装。**默认安装**（`%LOCALAPPDATA%`、开始菜单/桌面快捷方式、HKCU Run）、安装器窗口关闭后应用驻留（ShellExecute 分离启动）与默认卸载未在沙箱验证；安装器启动/驻留需用户重装后复测（见下） |
 | UI 截图 | ✅ 已提交 | `docs/superpowers/verification/task10-*.png`（浅色、手动断开、音量 tooltip、未连接为真实运行截图；深色/空状态为临时构建的模拟截图，见“截图”） |
 | 真机自动连接、断开/重连、自动开关、全部断开 30 秒、关闭到托盘、重启程序自动连接 | ✅ 已真机验证 | 红米 K80 Pro 真机（19:39–19:42）：自动连接成功；`断开` 后 35 秒保持手动断开，`连接` 恢复；关自动开关后不自动连、再开自动开关自动连；`全部断开` 后 35 秒不自动连回；`重新连接` 成功；关窗到托盘、第二次启动恢复窗口；`--exit` 退出后重启程序自动重连。证据见验证报告与 `evidence-task12-*.log` |
 | 真机音量：滑块 → 回环会话映射/读回 | ✅ 已真机验证 | UIA 将滑块设为 30% → AudioProbe 读回该设备回环会话 `0.300`；设为 80% → 读回 `0.800`（只影响该设备会话） |
 | 真机播放听感、滑块听感变化 | ⏳ 待用户确认 | 需用户播放手机音频并确认电脑能听到、30%/80% 听感明显变化；目前仅完成会话音量读回 |
-| 正常完整性安装/卸载、开机自启（HKCU Run/StartupApproved）、登录后静默启动、真实重启恢复 | ❌ 待用户验证 | 低完整性沙箱不能写 `%LOCALAPPDATA%`/`%APPDATA%`/HKCU；需用户双击 `dist\BTAudioBridge\Install.cmd`（或工作区根目录 `安装蓝牙声桥.cmd`）并用正常桌面会话验证，随后重启一次 |
-| 开机自启（HKCU Run / StartupApproved）、登录后静默启动、真实重启恢复 | ❌ 尚未验证 | 正常完整性桌面 + 重启；Task 12 |
+| 正常完整性安装/卸载、安装器窗口关闭后应用驻留、开机自启（HKCU Run/StartupApproved）、登录后静默启动、真实重启恢复 | ⚠️ 待用户复测 | 用户 20:08 正常完整性安装后，应用在安装器窗口关闭时被终止（无 `应用已退出` 日志、无崩溃事件）；已定位为安装器用普通子进程启动、应用附着安装器控制台，现已改为 `Start-Process`（ShellExecute）分离启动（见“安装”）。**需用户重装后复测：关闭安装器窗口后应用仍在托盘运行**，并继续验证开机自启/重启；沙箱无法验证 ShellExecute |
 | 托盘图标/菜单目视、单实例窗口置前（真实桌面） | ⚠️ 部分验证 | 关闭到托盘（窗口消失、进程存活）、第二次启动恢复窗口并聚焦已在真机程序上验证；托盘图标/右键菜单目视与 `ms-settings:bluetooth` 真机启动仍待用户确认 |
 | 多设备（红米 + 小米 13） | ❌ 尚未真机验证 | 协调器与双设备逻辑有单元测试（含级联恢复）；小米 13 尚未在 Windows 配对；需用户配对后验收 |
 | 手机音量键/绝对音量、已连接但无声、默认输出切换 | ❌ 尚未真机验证 | 见“已知限制”；需用户配合 |
@@ -73,9 +72,11 @@
    - 把发布包内容复制到 `%LOCALAPPDATA%\Programs\BTAudioBridge`（`Install.cmd`、`scripts\install.ps1` 这两个安装器专用文件不会复制进安装目录；`Uninstall.cmd`、`scripts\uninstall.ps1` 供安装后自行卸载，随包文档 `LICENSE`、`THIRD_PARTY_NOTICES.md`、`README.md` 也会复制）；
    - 在保存的设置允许、且系统“启动应用”没有禁用该启动项时，预写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BTAudioBridge` 为 `"<安装目录>\BTAudioBridge.exe" --minimized`（已有设置关闭自启或系统已禁用时不覆盖，交由应用启动时同步）；
    - 创建开始菜单快捷方式 `蓝牙声桥.lnk` 和桌面快捷方式 `蓝牙声桥.lnk`；
-   - 启动安装后的 `BTAudioBridge.exe`（**不带** `--minimized`，所以首次会显示设置窗口）。
+   - 以**分离方式**启动安装后的 `BTAudioBridge.exe`（**不带** `--minimized`，所以首次会显示设置窗口）：脚本用 `Start-Process`（ShellExecute）而不是普通子进程，应用不附着安装器控制台；**关闭 `Install.cmd` 的窗口后应用会继续在托盘运行**。脚本仍等待约 2.5 秒确认进程没有立即退出、输出 PID，启动失败会报错并非零退出。低完整性/受限环境（如沙箱）中 ShellExecute 可能挂起，此时用 `-NoLaunch` 只安装不启动，稍后从开始菜单/桌面快捷方式启动。
 4. 首次启动后，程序按保存的设置同步开机自启项（默认开），之后登录 Windows 只出现托盘图标，不弹窗口。
 5. 安装脚本**不会清除** `%APPDATA%\BTAudioBridge` 下的设置和日志；重新安装/覆盖安装会保留设置，重新启动后生效。
+
+> 正常完整性下“安装完成并关闭安装器窗口后，应用仍在托盘运行”的持久性需在重装后由用户复测（Task 12）。此前 20:08 的首轮正常完整性测试中，应用因附着安装器控制台而在安装器窗口关闭时被终止；本修复改为 ShellExecute 分离启动，沙箱无法验证该路径。
 
 **安装位置**
 
@@ -239,8 +240,8 @@
 9. **平台限制**：Windows 10 2004+ / Windows 11 x64；需要支持 A2DP Sink 的蓝牙适配器；不支持仅 A2DP Source 的适配器。Unsupported 设备会显示“此设备不支持音频接收”。Windows 10 2004 以下不支持。
 10. **低完整性/受控环境**：沙箱或安全策略禁止写 `%APPDATA%`、HKCU 或快捷方式时，应用仍能运行并按实际状态显示（开机自启显示关、设置/日志无法持久化）；此时无法验证开机自启、设置/日志持久化与快捷方式。请在普通桌面会话（正常完整性）使用/验证。
 11. **`Uninstall.cmd` 的退出码与窗口**：安装目录里的 `Uninstall.cmd` 会在**新窗口**执行卸载并**立即返回 0**（仅表示已启动新窗口）；它**无法**用退出码报告成功/失败（失败显示在新窗口，新窗口默认等待 Enter 关闭）。发布包里的 `Uninstall.cmd` 在当前窗口同步执行并返回脚本退出码。自动化/脚本请直接调用 `scripts\uninstall.ps1`（同步执行并返回真实退出码：0 成功、非 0 失败）。`BTAUDIO_NO_PAUSE=1` 可跳过交互等待。`Uninstall.cmd` 新窗口的暂停/Enter 交互未在沙箱人工目视验证（Task 12）。
-12. **安装脚本与自动化输出捕获**：安装脚本会以普通子进程启动托盘应用；在 Windows PowerShell 5.1 下，应用会继承安装脚本的句柄。直接运行通常没问题；但若用管道捕获安装脚本输出并让应用保持运行，管道可能直到应用退出才结束。脚本化安装可加 `-NoLaunch` 后再单独启动应用，或安装后用 `--exit` 停止应用。
-13. **未验证清单**：真机播放听感/滑块听感、双设备（小米 13 配对）、手机音量键/绝对音量、已连接但无声、默认输出切换、正常完整性安装/卸载与开机自启、真实重启恢复、托盘视觉与 `ms-settings:bluetooth` 启动——均需用户配合验收；红米自动连接、断开/重连、自动开关、全部断开 30 秒、关闭到托盘、重启程序自动连接、音量会话映射/读回已真机验证。详见“当前验证状态”与验证报告。
+12. **安装器启动方式与自动化**：安装脚本通过 `Start-Process`（ShellExecute）分离启动应用，应用不附着安装器控制台、不继承安装器句柄，关闭安装器窗口不应终止托盘应用；正常完整性下“关闭安装器窗口后仍驻留”需用户重装后复测（Task 12）。低完整性/受限环境（沙箱）中 ShellExecute 可能挂起，沙箱/自动化安装请加 `-NoLaunch` 后单独启动（`-NoLaunch` 只跳过启动，复制/快捷方式/自启项不变）。
+13. **未验证清单**：真机播放听感/滑块听感、双设备（小米 13 配对）、手机音量键/绝对音量、已连接但无声、默认输出切换、正常完整性安装/卸载（含关闭安装器窗口后应用驻留）与开机自启、真实重启恢复、托盘视觉与 `ms-settings:bluetooth` 启动——均需用户配合验收；红米自动连接、断开/重连、自动开关、全部断开 30 秒、关闭到托盘、重启程序自动连接、音量会话映射/读回已真机验证。详见“当前验证状态”与验证报告。
 
 ## 从源码构建
 
@@ -328,7 +329,7 @@ dist/                         # 发布输出（.gitignore，不提交）
 | `install.ps1` | `-InstallDir <目录>` | 安装到指定目录，代替 `%LOCALAPPDATA%\Programs\BTAudioBridge`（只接受不存在、空目录或旧安装目录；拒绝含无关文件的目录、文件、驱动器根/系统目录、源码仓库、发布包、发布包根自身） |
 | `install.ps1` | `-NoShortcuts` | 不创建开始菜单/桌面快捷方式 |
 | `install.ps1` | `-NoStartup` | 安装脚本不预写 HKCU Run（应用启动后仍会按自身设置与系统实际状态同步自启项） |
-| `install.ps1` | `-NoLaunch` | 只复制/建快捷方式/写自启项，不启动应用 |
+| `install.ps1` | `-NoLaunch` | 只复制/建快捷方式/写自启项，不启动应用（沙箱/自动化：ShellExecute 在低完整性环境可能挂起；正常安装不要加） |
 | `uninstall.ps1` | `-InstallDir <目录>` | 卸载指定目录（默认：由 `Uninstall.cmd` 传入、或从安装目录脚本位置推断、或 `%LOCALAPPDATA%\Programs\BTAudioBridge`）；目标为文件、受保护目录、发布包/源码或非安装目录时拒绝且不做任何改动 |
 | `uninstall.ps1` | `-NoShortcuts` / `-NoStartup` | 跳过快捷方式 / HKCU 自启项清理 |
 | `uninstall.ps1` | `-DataDir <目录>` | 用另一个数据目录验证“保留 / `-PurgeData`”逻辑（默认 `%APPDATA%\BTAudioBridge`；仅测试用）；与 `-PurgeData` 同用时要求目录同时含 `settings.json` 与 `app.log`/`app.log.1`，或目录名为 `BTAudioBridge` 且至少含其中一个 |
@@ -340,7 +341,7 @@ dist/                         # 发布输出（.gitignore，不提交）
   ```powershell
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "E:\path\to\BTAudioBridge\scripts\uninstall.ps1" -InstallDir "E:\path\to\install" -NoShortcuts -NoStartup
   ```
-- 沙箱（低完整性）中不能写 `%LOCALAPPDATA%`、`%APPDATA%`、HKCU 或快捷方式，因此默认安装/卸载，以及快捷方式、HKCU Run、真实数据目录的验证必须由用户/正常完整性会话完成（Task 12）。沙箱中在 `.tools\install-probe` 与 `.tools\install-probe-data` 上验证了安装/启动/停止/卸载/数据保留与清理路径。
+- 沙箱（低完整性）中不能写 `%LOCALAPPDATA%`、`%APPDATA%`、HKCU 或快捷方式，因此默认安装/卸载，以及快捷方式、HKCU Run、真实数据目录的验证必须由用户/正常完整性会话完成（Task 12）。沙箱中在 `.tools\install-probe` 与 `.tools\install-probe-data` 上用 `-NoLaunch` 验证了安装/停旧实例/卸载/数据保留与清理路径；ShellExecute 分离启动与安装器窗口关闭后的驻留无法在沙箱验证，需正常完整性用户复测。
 
 ## 许可与致谢
 
