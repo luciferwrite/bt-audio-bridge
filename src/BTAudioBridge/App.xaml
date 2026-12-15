@@ -1,0 +1,11 @@
+<Application x:Class="BTAudioBridge.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             ShutdownMode="OnExplicitShutdown">
+    <!--
+        不设 StartupUri：主窗口由 App.OnStartup 创建并保持隐藏（开机自启的最小化参数下不显示）。
+        ShutdownMode=OnExplicitShutdown：关闭/最小化窗口只是隐藏到托盘，只有托盘“退出”或退出参数才结束进程。
+        Task 10 会在这里合并主题资源字典。
+    -->
+    <Application.Resources />
+</Application>

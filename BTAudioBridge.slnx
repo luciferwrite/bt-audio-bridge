@@ -1,4 +1,5 @@
 <Solution>
+  <Project Path="src/BTAudioBridge/BTAudioBridge.csproj" />
   <Project Path="src/BTAudioBridge.Core/BTAudioBridge.Core.csproj" />
   <Project Path="tests/BTAudioBridge.Tests/BTAudioBridge.Tests.csproj" />
   <Project Path="tools/AudioProbe/AudioProbe.csproj" />

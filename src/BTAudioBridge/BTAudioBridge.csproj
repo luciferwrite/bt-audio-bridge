@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>BTAudioBridge</RootNamespace>
+    <AssemblyName>BTAudioBridge</AssemblyName>
+
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>蓝牙声桥</Product>
+    <AssemblyTitle>蓝牙声桥</AssemblyTitle>
+    <Description>把 Windows 电脑变成蓝牙音频接收端，支持多台设备同时连接与逐设备音量</Description>
+    <Copyright>Copyright © 2026</Copyright>
+
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!--
+        WinForms 分析器建议在清单里写 DPI 的 WFO0003 提示：这个应用以 WPF 为主，
+        WinForms 只用于 NotifyIcon，WPF 的 PerMonitorV2 声明只能写在 app.manifest 里。
+    -->
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BTAudioBridge.Core\BTAudioBridge.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- exe 的 Win32 图标由 ApplicationIcon 嵌入；这份文件同时用于托盘/窗口图标和发布产物。 -->
+    <Content Include="Assets\app.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 以 pack:// 资源嵌入，MainWindow 的 Icon="Assets/app.ico" 才能在运行时解析。 -->
+    <Resource Include="Assets\app.ico" />
+  </ItemGroup>
+
+</Project>
