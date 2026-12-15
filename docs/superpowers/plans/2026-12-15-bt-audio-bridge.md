@@ -160,10 +160,10 @@ git commit -m "chore: scaffold solution, test harness and build scripts"
 - Modify: `tests/BTAudioBridge.Tests/Program.cs`
 
 **Interfaces:**
-- Produces: `AppSettings`（`SchemaVersion=1`、`StartWithWindows=true`、`AutoConnectDisabledIds`、`Volumes`、`Normalize()`、`IsAutoConnectEnabled(string)`、`SetAutoConnectEnabled(string,bool)`、`GetVolume(string)`、`SetVolume(string,float)`）；`ISettingsStore { AppSettings Current { get; } void Save(); }`；`JsonSettingsStore(string folder)`（构造时读取，`FilePath` 属性，原子保存）。
+- Produces: `AppSettings`（`SchemaVersion=1`、`StartWithWindows=true`、`AutoConnectDisabledIds`、`Volumes`、`Normalize()`、`IsAutoConnectEnabled(string)`、`SetAutoConnectEnabled(string,bool)`、`GetVolume(string)`、`SetVolume(string,float)`）；`ISettingsStore { AppSettings Current { get; } void Save(); }`；`JsonSettingsStore(string folder, Action<string>? log = null)`（构造时读取，`FilePath` 属性，原子保存、加锁串行；加载/保存失败通过 `log` 记录但不抛出）。
 - Consumes: `TestRunner`/`Assert`/`TestTempDir`。
 
-- [ ] **Step 1: 写失败测试**
+- [x] **Step 1: 写失败测试**
 
 ```csharp
 public static void Register(TestRunner t)
@@ -240,21 +240,21 @@ public static void Register(TestRunner t)
 
 `TestTempDir` 在系统临时目录创建唯一目录，`Dispose` 递归删除（失败不抛）；测试类静态 `Register` 由 `Program` 调用。
 
-- [ ] **Step 2: 运行确认失败**
+- [x] **Step 2: 运行确认失败**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter settings`
 Expected: 编译失败于 `AppSettings`/`JsonSettingsStore` 尚不存在。
 
-- [ ] **Step 3: 实现设置模型与存储**
+- [x] **Step 3: 实现设置模型与存储**
 
 `AppSettings` 用 `System.Text.Json` 可序列化属性；`Normalize()` 补齐 null 集合、去重、音量 clamp 到 0..1、NaN/Infinity 归 1.0；`SetAutoConnectEnabled(false)` 只加一次，`true` 移除；`GetVolume` 缺省 1.0。`JsonSettingsStore.Save()` 先写 `settings.json.tmp` 再 `File.Move(..., overwrite:true)`；读取异常、缺文件、损坏均回退默认值并 Normalize；写入目录不存在时创建。测试不得写入真实 `%APPDATA%`。
 
-- [ ] **Step 4: 运行确认通过**
+- [x] **Step 4: 运行确认通过**
 
 Run: `pwsh -NoProfile -File scripts/test.ps1 -Filter settings`
-Expected: 6 个 `settings.*` 全 PASS。
+Expected: 原有 6 个 `settings.*` + 3 个失败/并发用例（`settings.save-failure-is-swallowed-and-logged`、`settings.load-failure-is-logged`、`settings.concurrent-saves-do-not-corrupt`）共 9 个全 PASS。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/BTAudioBridge.Core/Settings tests/BTAudioBridge.Tests
@@ -814,7 +814,7 @@ git commit -m "feat: add device row view model and auto-connect coordinator"
 
 `App.OnStartup`：
 1. 处理 `--exit`/单实例（如上）。
-2. `AppLog.Initialize(%APPDATA%\BTAudioBridge)`；读 settings（`JsonSettingsStore`）；创建 `StartupManager(new RegistryStore(), "\"<Environment.ProcessPath>\" --minimized")`；`var effective = startup.Reconcile(settings.Current.StartWithWindows)`；若 effective != settings.Current.StartWithWindows，则写回并保存；记录实际自启状态。
+2. `AppLog.Initialize(%APPDATA%\BTAudioBridge)`；读 settings（`new JsonSettingsStore(%APPDATA%\BTAudioBridge, AppLog.Write)`）；创建 `StartupManager(new RegistryStore(), "\"<Environment.ProcessPath>\" --minimized")`；`var effective = startup.Reconcile(settings.Current.StartWithWindows)`；若 effective != settings.Current.StartWithWindows，则写回并保存；记录实际自启状态。
 3. 创建 `AudioSinkService`、`DeviceVolumeService(new CoreAudioSessionSource())`、`DeviceCoordinator(..., new WpfDispatcher(Dispatcher), log: AppLog.Write)`；创建 MainWindow（占位）并隐藏（初始不 Show）；创建 TrayIcon；订阅 coordinator.PropertyChanged 更新托盘；`coordinator.Start()`。
 4. `--minimized` 不显示窗口；否则 `ShowSettings()`。窗口图标/标题；任务栏仅在显示时出现。
 5. 退出：`ExitApp()` 置 `_exiting=true`，`await coordinator.ShutdownAsync()`，`tray.Dispose()`，`window.AllowClose()`/Close，`settings.Save()`，`AppLog.Write`，释放 mutex/事件，`Shutdown()`。`OnExit` 兜底释放。`--exit` 助手等待 Mutex 释放（参考 BTAudioSink 的 `RequestRunningInstanceExit`；不启用 Mica 相关逻辑）。
