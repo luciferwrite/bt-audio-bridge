@@ -45,6 +45,18 @@ public static class UiText
     /// <summary>Default row status text when the device disappeared from the list.</summary>
     public const string StatusRemoved = "设备已移除";
 
+    /// <summary>
+    /// Detail shown on the auto-connect <see cref="DeviceStatus.Waiting"/> row when an attempt failed
+    /// without a service-provided reason (for example a transport that reports only a boolean failure).
+    /// </summary>
+    public const string AutoRetryWaitingDetail = "连接超时 · 稍后自动重试";
+
+    /// <summary>
+    /// Detail shown on the auto-connect <see cref="DeviceStatus.BluetoothNotConnected"/> row when a wake
+    /// attempt failed without a service-provided reason.
+    /// </summary>
+    public const string AutoRetryBluetoothNotConnectedDetail = "等待手机蓝牙连接 · 将自动重试";
+
     /// <summary>Primary action text: connect.</summary>
     public const string ActionConnect = "连接";
 

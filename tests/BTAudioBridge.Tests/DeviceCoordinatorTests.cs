@@ -669,7 +669,10 @@ public static class DeviceCoordinatorTests
                 () => row.Status == DeviceStatus.BluetoothNotConnected && h.Audio.ConnectCalls >= 1,
                 TimeSpan.FromSeconds(3),
                 "first wake attempt");
-            Assert.Equal("手机蓝牙未连接 · 正在尝试连接", row.StatusText);
+            // 自动重试失败会把事件里的原因带到 BluetoothNotConnected（不再只显示笼统等待文案）。
+            Assert.Equal("未链接", row.Detail);
+            Assert.Equal("未链接", row.StatusText);
+            Assert.Equal("连接", row.PrimaryActionText);
             await WaitUntilAsync(() => h.Audio.ConnectCalls >= 2, TimeSpan.FromSeconds(3), "second wake attempt");
 
             // Wake attempts exhausted: fall back to polling the link; no ConnectAsync during polling.
@@ -786,6 +789,455 @@ public static class DeviceCoordinatorTests
             Assert.Equal(0, h.Audio.DisposeCount);
             Assert.Equal(0, h.Volume.DisposeCount);
         });
+
+        t.Add("coordinator.auto-retry-shows-failure-detail", async () =>
+        {
+            using var h = TestHarness.Create(CreateOptions(linkedRetryDelay: TimeSpan.FromMilliseconds(300)));
+            const string reason = "设备未在超时时间内响应。请在设备端确认连接，或在其蓝牙设备列表中选择本机。";
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.Linked);
+            h.Audio.SetConnectResult("redmi", opened: false, failureDetail: reason);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitForRowAsync(h.Coordinator, "redmi");
+            var row = h.Coordinator.Devices.Single();
+
+            // Auto retry used to replace ConnectFailed with a detail-less Waiting; the reason must survive.
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.Waiting && row.Detail == reason,
+                TimeSpan.FromSeconds(3),
+                "Waiting carries the event detail");
+            Assert.Equal(reason, row.StatusText);
+            Assert.Equal("连接", row.PrimaryActionText);
+            Assert.True(row.CanUsePrimaryAction);
+            Assert.False(row.IsBusy);
+            Assert.False(row.IsConnected);
+
+            // The next attempt starts as Connecting and clears the old reason; block it so this is observable.
+            h.Audio.SetConnectResult("redmi", opened: false, block: true, failureDetail: reason);
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.Connecting && row.Detail == null,
+                TimeSpan.FromSeconds(3),
+                "next auto attempt clears the previous detail");
+            Assert.Equal("正在连接…", row.StatusText);
+            Assert.Equal("连接中…", row.PrimaryActionText);
+            Assert.False(row.CanUsePrimaryAction);
+            h.Audio.ReleaseConnect("redmi");
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.Waiting && row.Detail == reason,
+                TimeSpan.FromSeconds(3),
+                "blocked attempt fails with the detail again");
+
+            // No event detail at all: fall back to the mapped retry explanation rather than dropping the reason.
+            h.Audio.SuppressConnectFailureEvents = true;
+            h.Audio.SetConnectResult("redmi", opened: false);
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.Waiting && row.Detail == "连接超时 · 稍后自动重试",
+                TimeSpan.FromSeconds(3),
+                "mapped fallback detail when no event reason arrives");
+            Assert.Equal("连接超时 · 稍后自动重试", row.StatusText);
+            Assert.Equal("连接", row.PrimaryActionText);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.notlinked-wake-failure-shows-detail", async () =>
+        {
+            var options = new AutoConnectOptions
+            {
+                LinkedRetryDelays = new[] { TimeSpan.FromMilliseconds(20) },
+                WakeRetryDelays = new[] { TimeSpan.FromMilliseconds(20) },
+                MaxWakeAttempts = 1,
+                NotLinkedPollInterval = TimeSpan.FromMilliseconds(10),
+                NotLinkedWakeInterval = TimeSpan.FromMilliseconds(600),
+                UnexpectedDisconnectDelay = TimeSpan.FromMilliseconds(20),
+                OpenedConfirmDelay = TimeSpan.FromMilliseconds(5),
+            };
+            using var h = TestHarness.Create(options);
+            const string reason = "设备未在超时时间内响应。";
+            h.Audio.AddDevice("redmi", "Redmi", BluetoothLinkState.NotLinked);
+            h.Audio.SetConnectResult("redmi", opened: false, failureDetail: reason);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitForRowAsync(h.Coordinator, "redmi");
+            var row = h.Coordinator.Devices.Single();
+
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.BluetoothNotConnected && row.Detail == reason,
+                TimeSpan.FromSeconds(3),
+                "NotLinked wake failure keeps the event detail");
+            Assert.Equal(reason, row.StatusText);
+            Assert.Equal("连接", row.PrimaryActionText);
+            Assert.True(row.CanUsePrimaryAction);
+
+            // Polling between wake attempts must not wipe the reason.
+            var queriesBefore = h.Audio.LinkQueryCalls;
+            await WaitUntilAsync(
+                () => h.Audio.LinkQueryCalls >= queriesBefore + 3,
+                TimeSpan.FromSeconds(3),
+                "link polling after the wake attempt");
+            Assert.Equal(1, h.Audio.ConnectCalls);
+            Assert.Equal(DeviceStatus.BluetoothNotConnected, row.Status);
+            Assert.Equal(reason, row.Detail);
+            Assert.Equal(reason, row.StatusText);
+
+            // The next allowed wake has no event detail: mapped fallback, then success clears the detail.
+            h.Audio.SuppressConnectFailureEvents = true;
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.BluetoothNotConnected
+                    && row.Detail == "等待手机蓝牙连接 · 将自动重试",
+                TimeSpan.FromSeconds(3),
+                "mapped fallback detail for a wake failure without an event reason");
+            Assert.Equal("等待手机蓝牙连接 · 将自动重试", row.StatusText);
+            Assert.Equal(2, h.Audio.ConnectCalls);
+
+            h.Audio.SetLink("redmi", BluetoothLinkState.Linked);
+            h.Audio.SetConnectResult("redmi", opened: true);
+            await WaitUntilAsync(
+                () => row.Status == DeviceStatus.Connected,
+                TimeSpan.FromSeconds(3),
+                "connected once the link is up");
+            Assert.Equal(3, h.Audio.ConnectCalls);
+            Assert.Null(row.Detail);
+            Assert.Equal("已连接 · 独立音量", row.StatusText);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.cascade-restore-keeps-other-connected", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.CascadeRestoreEnabled = true;
+            h.Audio.CascadeRestoreDelay = TimeSpan.FromMilliseconds(20);
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilAsync(
+                () => h.Coordinator.Devices.Count == 2 && h.Coordinator.Devices.All(r => r.Status == DeviceStatus.Connected),
+                TimeSpan.FromSeconds(3),
+                "both devices connected");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+            var connects = h.Audio.ConnectCalls;
+
+            await h.Coordinator.DisconnectAsync("a");
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
+            Assert.Equal(DeviceStatus.Connected, rowB.Status); // no Closed event while the fake restores B
+
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopensSucceeded == 1 && h.Audio.IsOpened("b"),
+                TimeSpan.FromSeconds(3),
+                "cascade restore reopens B");
+            Assert.False(h.Audio.IsOpened("a"));
+            Assert.Equal(1, h.Audio.CascadeRestoresScheduled);
+            Assert.Equal(1, h.Audio.CascadeRestoreAttempts);
+            Assert.Equal(1, h.Audio.CascadeReopensSucceeded);
+            Assert.Equal(0, h.Audio.CascadeReopenFailures);
+            Assert.Equal(connects, h.Audio.ConnectCalls);
+            Assert.Equal(DeviceStatus.Connected, rowB.Status);
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.True(h.Volume.Active.ContainsKey("b"));
+            Assert.False(h.Volume.Active.ContainsKey("a"));
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.cascade-restore-failure-downgrades-and-auto-recovers", async () =>
+        {
+            using var h = TestHarness.Create(CreateOptions(unexpectedDisconnectDelay: TimeSpan.FromMilliseconds(200)));
+            h.Audio.CascadeRestoreEnabled = true;
+            h.Audio.CascadeRestoreDelay = TimeSpan.FromMilliseconds(20);
+            h.Audio.CascadeReopenSucceeds = false;
+            const string reason = "联动恢复失败：设备未响应。";
+            h.Audio.CascadeReopenFailureDetail = reason;
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilAsync(
+                () => h.Coordinator.Devices.Count == 2 && h.Coordinator.Devices.All(r => r.Status == DeviceStatus.Connected),
+                TimeSpan.FromSeconds(3),
+                "both devices connected");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+
+            await h.Coordinator.DisconnectAsync("a");
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopenFailures == 1
+                    && rowB.Status == DeviceStatus.Disconnected
+                    && rowB.Detail == reason,
+                TimeSpan.FromSeconds(3),
+                "failed cascade restore downgrades B with the reason");
+            Assert.Equal(reason, rowB.StatusText);
+            Assert.False(rowB.IsConnected);
+            Assert.False(h.Audio.IsOpened("b"));
+            Assert.False(h.Volume.Active.ContainsKey("b"));
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
+
+            await WaitUntilAsync(
+                () => rowB.Status == DeviceStatus.Connected
+                    && h.Audio.ConnectCalls >= 3
+                    && h.Audio.IsOpened("b"),
+                TimeSpan.FromSeconds(3),
+                "auto-connect retries and recovers B");
+            Assert.Equal(3, h.Audio.ConnectCalls);
+            Assert.Null(rowB.Detail);
+            Assert.Equal("已连接 · 独立音量", rowB.StatusText);
+            Assert.True(h.Volume.Active.ContainsKey("b"));
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.disconnect-all-suppresses-cascade-restore", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.CascadeRestoreEnabled = true;
+            h.Audio.CascadeRestoreDelay = TimeSpan.FromMilliseconds(30);
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilAsync(
+                () => h.Coordinator.Devices.Count == 2 && h.Coordinator.Devices.All(r => r.Status == DeviceStatus.Connected),
+                TimeSpan.FromSeconds(3),
+                "both devices connected");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            var connects = h.Audio.ConnectCalls;
+
+            await h.Coordinator.DisconnectAllAsync();
+            Assert.True(h.Coordinator.Devices.All(r => r.Status == DeviceStatus.ManualDisconnected));
+            Assert.False(h.Coordinator.CanDisconnectAll);
+            Assert.Equal(0, h.Volume.Active.Count);
+            Assert.False(h.Audio.IsOpened("a"));
+            Assert.False(h.Audio.IsOpened("b"));
+            Assert.Equal(0, h.Audio.CascadeRestoresScheduled);
+            Assert.Equal(0, h.Audio.CascadeRestoreAttempts);
+
+            await Task.Delay(120); // > cascade delay (30 ms) and retry delay (20 ms)
+            Assert.Equal(0, h.Audio.CascadeRestoresScheduled);
+            Assert.Equal(0, h.Audio.CascadeRestoreAttempts);
+            Assert.False(h.Audio.IsOpened("a"));
+            Assert.False(h.Audio.IsOpened("b"));
+            Assert.Equal(connects, h.Audio.ConnectCalls);
+            Assert.True(h.Coordinator.Devices.All(r => r.Status == DeviceStatus.ManualDisconnected));
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.disconnect-all-during-inflight-cascade-restore", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.CascadeRestoreEnabled = true;
+            h.Audio.CascadeRestoreDelay = TimeSpan.FromMilliseconds(10);
+            h.Audio.BlockCascadeReopen = true;
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilAsync(
+                () => h.Coordinator.Devices.Count == 2 && h.Coordinator.Devices.All(r => r.Status == DeviceStatus.Connected),
+                TimeSpan.FromSeconds(3),
+                "both devices connected");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+            var connects = h.Audio.ConnectCalls;
+
+            await h.Coordinator.DisconnectAsync("a");
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopenWaiting == 1,
+                TimeSpan.FromSeconds(3),
+                "cascade restore is in flight past its alive check");
+            Assert.Equal(DeviceStatus.Connected, rowB.Status);
+            Assert.False(h.Audio.IsOpened("b")); // the system closed it; the fake is about to reopen it
+
+            var disconnectAll = h.Coordinator.DisconnectAllAsync();
+            h.Audio.ReleaseCascadeReopen();
+            await disconnectAll;
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopensSucceeded == 1
+                    && rowA.Status == DeviceStatus.ManualDisconnected
+                    && rowB.Status == DeviceStatus.ManualDisconnected
+                    && !h.Audio.IsOpened("b"),
+                TimeSpan.FromSeconds(3),
+                "in-flight cascade reopen is cleaned up under the all-disconnect hold");
+            await Task.Delay(120);
+            Assert.False(h.Audio.IsOpened("a"));
+            Assert.False(h.Audio.IsOpened("b"));
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowB.Status);
+            Assert.Equal(connects, h.Audio.ConnectCalls);
+            Assert.False(h.Coordinator.CanDisconnectAll);
+            Assert.Equal(0, h.Volume.Active.Count);
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.Equal(1, h.Audio.CascadeRestoresScheduled);
+            Assert.Equal(1, h.Audio.CascadeReopensSucceeded);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.manual-hold-during-inflight-cascade-restore", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.CascadeRestoreEnabled = true;
+            h.Audio.CascadeRestoreDelay = TimeSpan.FromMilliseconds(10);
+            h.Audio.BlockCascadeReopen = true;
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilAsync(
+                () => h.Coordinator.Devices.Count == 2 && h.Coordinator.Devices.All(r => r.Status == DeviceStatus.Connected),
+                TimeSpan.FromSeconds(3),
+                "both devices connected");
+            await WaitForActiveAsync(h.Volume, "a", "b");
+            var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+            var connects = h.Audio.ConnectCalls;
+
+            await h.Coordinator.DisconnectAsync("a");
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopenWaiting == 1,
+                TimeSpan.FromSeconds(3),
+                "cascade restore is in flight");
+            Assert.Equal(DeviceStatus.Connected, rowB.Status);
+
+            // User manually disconnects B while the restore is in flight; the restore still reopens it
+            // after release, and the hold safety net must close it again and keep the row manual-disconnected.
+            await h.Coordinator.DisconnectAsync("b");
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowB.Status);
+            Assert.False(h.Audio.IsOpened("b"));
+            h.Audio.ReleaseCascadeReopen();
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopensSucceeded == 1
+                    && rowB.Status == DeviceStatus.ManualDisconnected
+                    && !h.Audio.IsOpened("b"),
+                TimeSpan.FromSeconds(3),
+                "late cascade reopen under a manual hold is disconnected again");
+            await Task.Delay(100);
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowB.Status);
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowA.Status);
+            Assert.False(h.Audio.IsOpened("a"));
+            Assert.False(h.Audio.IsOpened("b"));
+            Assert.Equal(connects, h.Audio.ConnectCalls);
+            Assert.False(h.Coordinator.CanDisconnectAll);
+            Assert.Equal(0, h.Volume.Active.Count);
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            await h.Coordinator.ShutdownAsync();
+        });
+
+        t.Add("coordinator.active-volume-set-matches-connected-rows", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Settings.Current.SetAutoConnectEnabled("a", false);
+            h.Settings.Current.SetAutoConnectEnabled("b", false);
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitForRowAsync(h.Coordinator, "a");
+            await WaitForRowAsync(h.Coordinator, "b");
+            var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+
+            await h.Coordinator.ConnectAsync("a");
+            await h.Coordinator.ConnectAsync("b");
+            Assert.Equal(DeviceStatus.Connected, rowA.Status);
+            Assert.Equal(DeviceStatus.Connected, rowB.Status);
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.True(h.Volume.Active.ContainsKey("a"));
+            Assert.True(h.Volume.Active.ContainsKey("b"));
+
+            // While Reconnect is blocked after releasing its old connection, the row is not connected
+            // and must not remain in the active volume set.
+            h.Audio.SetConnectResult("a", opened: true, block: true);
+            var reconnectTask = h.Coordinator.ReconnectAsync("a");
+            await WaitUntilAsync(
+                () => rowA.Status == DeviceStatus.Reconnecting && h.Audio.ConnectCalls >= 3,
+                TimeSpan.FromSeconds(3),
+                "reconnect blocked after its old connection was released");
+            Assert.False(rowA.IsConnected);
+            Assert.False(h.Volume.Active.ContainsKey("a"));
+            Assert.True(h.Volume.Active.ContainsKey("b"));
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            h.Audio.ReleaseConnect("a");
+            await reconnectTask;
+            Assert.Equal(DeviceStatus.Connected, rowA.Status);
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            Assert.True(h.Volume.Active.ContainsKey("a"));
+
+            // A failed Reconnect leaves A on ConnectFailed; the active set must drop A and keep B.
+            h.Audio.SetConnectResult("a", opened: false, failureDetail: "连接超时");
+            await h.Coordinator.ReconnectAsync("a");
+            Assert.Equal(DeviceStatus.ConnectFailed, rowA.Status);
+            Assert.False(rowA.IsConnected);
+            Assert.False(h.Volume.Active.ContainsKey("a"));
+            Assert.True(h.Volume.Active.ContainsKey("b"));
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+
+            // A successful retry and a single disconnect keep the invariant as well.
+            h.Audio.SetConnectResult("a", opened: true);
+            await h.Coordinator.ReconnectAsync("a");
+            Assert.Equal(DeviceStatus.Connected, rowA.Status);
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            await h.Coordinator.DisconnectAsync("b");
+            Assert.Equal(DeviceStatus.ManualDisconnected, rowB.Status);
+            Assert.False(h.Volume.Active.ContainsKey("b"));
+            Assert.True(h.Volume.Active.ContainsKey("a"));
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+            await h.Coordinator.ShutdownAsync();
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+        });
+
+        t.Add("coordinator.shutdown-late-cascade-reopen-is-disconnected", async () =>
+        {
+            using var h = TestHarness.Create(FastOptions);
+            h.Audio.CascadeRestoreEnabled = true;
+            h.Audio.CascadeRestoreDelay = TimeSpan.FromMilliseconds(10);
+            h.Audio.BlockCascadeReopen = true;
+            h.Audio.AddDevice("a", "Device A", BluetoothLinkState.Linked);
+            h.Audio.AddDevice("b", "Device B", BluetoothLinkState.Linked);
+            h.Coordinator.Start();
+            h.Audio.CompleteEnumeration();
+            await WaitUntilAsync(
+                () => h.Coordinator.Devices.Count == 2 && h.Coordinator.Devices.All(r => r.Status == DeviceStatus.Connected),
+                TimeSpan.FromSeconds(3),
+                "both devices connected");
+            var rowA = h.Coordinator.Devices.Single(r => r.Id == "a");
+            var rowB = h.Coordinator.Devices.Single(r => r.Id == "b");
+            var connects = h.Audio.ConnectCalls;
+
+            await h.Coordinator.DisconnectAsync("a");
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopenWaiting == 1,
+                TimeSpan.FromSeconds(3),
+                "cascade restore is in flight");
+            Assert.Equal(DeviceStatus.Connected, rowB.Status);
+
+            // Shutdown disconnects B and suppresses new restores; the already in-flight restore still
+            // reopens B after release, and the shutdown safety net must disconnect it again.
+            var shutdown = h.Coordinator.ShutdownAsync();
+            h.Audio.ReleaseCascadeReopen();
+            await shutdown;
+            await WaitUntilAsync(
+                () => h.Audio.CascadeReopensSucceeded == 1
+                    && rowA.Status == DeviceStatus.Disconnected
+                    && rowB.Status == DeviceStatus.Disconnected
+                    && !h.Audio.IsOpened("b"),
+                TimeSpan.FromSeconds(3),
+                "late cascade reopen after shutdown is disconnected");
+            await Task.Delay(100);
+            Assert.Equal(DeviceStatus.Disconnected, rowA.Status);
+            Assert.Equal(DeviceStatus.Disconnected, rowB.Status);
+            Assert.False(h.Audio.IsOpened("a"));
+            Assert.False(h.Audio.IsOpened("b"));
+            Assert.Equal(connects, h.Audio.ConnectCalls);
+            Assert.Equal(0, h.Volume.Active.Count);
+            AssertActiveVolumesMatchConnectedRows(h.Coordinator, h.Volume);
+        });
     }
 
     private static AutoConnectOptions CreateOptions(
@@ -831,6 +1283,21 @@ public static class DeviceCoordinatorTests
             },
             TimeSpan.FromSeconds(3),
             $"volume active set [{string.Join(", ", ids)}]");
+    }
+
+    /// <summary>Invariant: the fake volume service's active set equals the currently connected rows.</summary>
+    private static void AssertActiveVolumesMatchConnectedRows(DeviceCoordinator coordinator, FakeDeviceVolumeService volume)
+    {
+        var expected = coordinator.Devices
+            .Where(row => row.IsConnected)
+            .ToDictionary(row => row.Id, row => row.VolumePercent / 100f, StringComparer.Ordinal);
+        var active = volume.Active;
+        Assert.Equal(expected.Count, active.Count, "active volume set count");
+        foreach (var pair in expected)
+        {
+            Assert.True(active.TryGetValue(pair.Key, out var value), $"active volume set missing '{pair.Key}'");
+            Assert.Near(pair.Value, value, 0.001f, $"active volume for '{pair.Key}'");
+        }
     }
 
     /// <summary>

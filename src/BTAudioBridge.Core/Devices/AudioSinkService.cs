@@ -71,8 +71,11 @@ public sealed class AudioSinkService : IAudioSinkService
     /// <summary>正在被自动恢复的设备：这段时间内它收到的 Closed 是系统连带产生的，不要拿去刷界面。</summary>
     private readonly HashSet<string> _restoring = new();
 
-    /// <summary>正在执行「全部断开」，此时不搞恢复。</summary>
-    private volatile bool _disconnectingAll;
+    /// <summary>级联恢复抑制计数；大于 0 时不安排恢复（全部断开/退出期间）。</summary>
+    private int _cascadeSuppressDepth;
+
+    /// <summary>正在执行「全部断开」或处于抑制作用域内，此时不搞恢复。</summary>
+    private bool DisconnectingAll => Volatile.Read(ref _cascadeSuppressDepth) > 0;
 
     private DeviceWatcher? _watcher;
     private volatile bool _disposed;
@@ -363,7 +366,7 @@ public sealed class AudioSinkService : IAudioSinkService
         }
 
         // 互斥点：从这一刻到恢复完成，其它设备收到的 Closed 是系统连带产生的，不要拿去刷界面。
-        if (!_disconnectingAll && othersOpened.Count > 0)
+        if (!DisconnectingAll && othersOpened.Count > 0)
         {
             lock (_gate)
             {
@@ -396,7 +399,7 @@ public sealed class AudioSinkService : IAudioSinkService
             $"断开 {Display(deviceId)}：前={before} 异常={error ?? "-"} 剩余={remaining} 其它[{othersBefore}] 后[{othersAfter}]");
 
         // 「全部断开」时绝不能启动恢复：用户要的是全断，恢复任务只是给「断一台牵连另一台」准备的。
-        if (!_disconnectingAll && othersOpened.Count > 0)
+        if (!DisconnectingAll && othersOpened.Count > 0)
         {
             _ = RestoreCascadeQuietlyAsync(othersOpened);
         }
@@ -417,30 +420,40 @@ public sealed class AudioSinkService : IAudioSinkService
     /// <summary>返回真正断开成功的台数。</summary>
     public int DisconnectAll()
     {
+        using var scope = SuspendCascadeRestore();
         List<string> ids;
         lock (_gate)
         {
             ids = new List<string>(_live.Keys);
         }
 
-        _disconnectingAll = true;
-        try
+        var closed = 0;
+        foreach (var id in ids)
         {
-            var closed = 0;
-            foreach (var id in ids)
+            if (Disconnect(id, out _))
             {
-                if (Disconnect(id, out _))
-                {
-                    closed++;
-                }
+                closed++;
             }
-            return closed;
         }
-        finally
+
+        return closed;
+    }
+
+    /// <inheritdoc />
+    public IDisposable SuspendCascadeRestore()
+    {
+        Interlocked.Increment(ref _cascadeSuppressDepth);
+        return new CascadeSuppressionScope(this);
+    }
+
+    private void EndCascadeSuppression()
+    {
+        if (Interlocked.Decrement(ref _cascadeSuppressDepth) == 0)
         {
-            _disconnectingAll = false;
             lock (_gate)
             {
+                // 作用域结束时清掉恢复标记，和原 DisconnectAll 的收尾保持一致：被压下的 Closed 事件
+                // 不再被当作联动，之后的恢复任务也看不到残留标记。
                 _restoring.Clear();
             }
         }
@@ -476,7 +489,7 @@ public sealed class AudioSinkService : IAudioSinkService
         foreach (var id in ids)
         {
             // 等待期间用户点了「全部断开」：这批恢复就不该再跑，否则会把刚断掉的设备又连回去。
-            if (_disconnectingAll) return;
+            if (DisconnectingAll) return;
 
             bool opened;
             bool alive;
@@ -696,6 +709,23 @@ public sealed class AudioSinkService : IAudioSinkService
             _names.TryGetValue(id, out name);
         }
         return name is null ? $"设备#{tag}" : $"{name}#{tag}";
+    }
+
+    /// <summary>可重入的级联恢复抑制作用域；Dispose 幂等，可安全跨线程释放。</summary>
+    private sealed class CascadeSuppressionScope : IDisposable
+    {
+        private AudioSinkService? _owner;
+
+        public CascadeSuppressionScope(AudioSinkService owner)
+        {
+            _owner = owner;
+        }
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            owner?.EndCascadeSuppression();
+        }
     }
 
     public void Dispose()

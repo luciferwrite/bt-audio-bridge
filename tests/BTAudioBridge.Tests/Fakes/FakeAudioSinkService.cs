@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using BTAudioBridge.Core.Devices;
 using BTAudioBridge.Core.Models;
@@ -20,6 +21,13 @@ public sealed class FakeAudioSinkService : IAudioSinkService
     private readonly object _sync = new();
     private readonly Dictionary<string, DeviceState> _devices = new(StringComparer.Ordinal);
     private readonly Dictionary<string, PendingConnectConfig> _pendingConnects = new(StringComparer.Ordinal);
+    private readonly List<TaskCompletionSource<bool>> _cascadeReopenGates = new();
+    private int _cascadeSuppressDepth;
+    private int _cascadeRestoresScheduled;
+    private int _cascadeRestoreAttempts;
+    private int _cascadeRestoresSkipped;
+    private int _cascadeReopensSucceeded;
+    private int _cascadeReopenFailures;
     private bool _started;
     private bool _enumerationCompleted;
     private int _connectCalls;
@@ -113,6 +121,110 @@ public sealed class FakeAudioSinkService : IAudioSinkService
     /// in Connecting while exercising a close that races the post-connect confirmation.
     /// </summary>
     public bool SuppressConnectedEvents { get; set; }
+
+    /// <summary>
+    /// When true, a failed <see cref="ConnectAsync"/> returns false without raising
+    /// <see cref="ConnectionChanged"/> (<see cref="DeviceStatus.ConnectFailed"/>), modelling a transport
+    /// that reports only a boolean failure with no actionable event detail.
+    /// </summary>
+    public bool SuppressConnectFailureEvents { get; set; }
+
+    /// <summary>
+    /// When true, disconnecting one opened device models the system cascade: every other opened device
+    /// is marked no longer opened (its <see cref="ConnectionChanged"/> Closed event is suppressed while
+    /// the fake "restores" it, like the real service's <c>_restoring</c> window) and a delayed restore
+    /// task reopens it. Defaults to false so unrelated tests keep the simple independent-device behavior.
+    /// </summary>
+    public bool CascadeRestoreEnabled { get; set; }
+
+    /// <summary>Delay before the cascade restore task checks/reopens each affected device.</summary>
+    public TimeSpan CascadeRestoreDelay { get; set; } = TimeSpan.FromMilliseconds(20);
+
+    /// <summary>Whether cascade restore reopens succeed (true) or emit <see cref="DeviceStatus.ConnectFailed"/> (false).</summary>
+    public bool CascadeReopenSucceeds { get; set; } = true;
+
+    /// <summary>Failure detail used when <see cref="CascadeReopenSucceeds"/> is false.</summary>
+    public string? CascadeReopenFailureDetail { get; set; }
+
+    /// <summary>
+    /// When true, a cascade restore that has passed its alive/suppression checks waits on
+    /// <see cref="ReleaseCascadeReopen"/> before actually reopening, modelling an in-flight restore that
+    /// can race a manual hold or all-disconnect. It reopens when released even if the device was
+    /// disconnected meanwhile (the coordinator's hold/safety net must clean it up).
+    /// </summary>
+    public bool BlockCascadeReopen { get; set; }
+
+    /// <summary>Number of cascade restore tasks scheduled (not counting suppressed single disconnects).</summary>
+    public int CascadeRestoresScheduled
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _cascadeRestoresScheduled;
+            }
+        }
+    }
+
+    /// <summary>Number of cascade restore attempts that passed the alive/suppression checks.</summary>
+    public int CascadeRestoreAttempts
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _cascadeRestoreAttempts;
+            }
+        }
+    }
+
+    /// <summary>Number of cascade reopen attempts that succeeded (after any <see cref="BlockCascadeReopen"/> wait).</summary>
+    public int CascadeReopensSucceeded
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _cascadeReopensSucceeded;
+            }
+        }
+    }
+
+    /// <summary>Number of cascade reopen attempts that emitted <see cref="DeviceStatus.ConnectFailed"/>.</summary>
+    public int CascadeReopenFailures
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _cascadeReopenFailures;
+            }
+        }
+    }
+
+    /// <summary>Number of cascade restore entries skipped because of suppression, removal or a closed device.</summary>
+    public int CascadeRestoresSkipped
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _cascadeRestoresSkipped;
+            }
+        }
+    }
+
+    /// <summary>Number of in-flight cascade reopen attempts currently waiting on <see cref="ReleaseCascadeReopen"/>.</summary>
+    public int CascadeReopenWaiting
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _cascadeReopenGates.Count;
+            }
+        }
+    }
 
     /// <summary>
     /// Adds (or replaces) a paired device. If the fake has already been started, <see cref="DeviceFound"/>
@@ -402,11 +514,15 @@ public sealed class FakeAudioSinkService : IAudioSinkService
         if (!opened)
         {
             SetClosed(deviceId);
-            ConnectionChanged?.Invoke(new ConnectionStateChange(
-                deviceId,
-                false,
-                DeviceStatus.ConnectFailed,
-                failureDetail ?? "连接失败"));
+            if (!SuppressConnectFailureEvents)
+            {
+                ConnectionChanged?.Invoke(new ConnectionStateChange(
+                    deviceId,
+                    false,
+                    DeviceStatus.ConnectFailed,
+                    failureDetail ?? "连接失败"));
+            }
+
             return false;
         }
 
@@ -433,6 +549,7 @@ public sealed class FakeAudioSinkService : IAudioSinkService
         bool wasConnected;
         bool succeed = true;
         string? failureDetail = null;
+        List<string> cascadeIds = new();
         lock (_sync)
         {
             _disconnectCalls++;
@@ -443,6 +560,31 @@ public sealed class FakeAudioSinkService : IAudioSinkService
                 failureDetail = existing.DisconnectFailureDetail;
                 existing.Opened = false;
                 existing.Connected = false;
+
+                if (wasConnected && CascadeRestoreEnabled)
+                {
+                    foreach (var pair in _devices)
+                    {
+                        if (pair.Key == deviceId || !pair.Value.Opened)
+                        {
+                            continue;
+                        }
+
+                        // 系统在释放一条 A2DP 会话时会把同一适配器上其它打开的设备一起打成 Closed；
+                        // 恢复窗口内真实服务压住这些 Closed 事件，这里同样不单独发事件。
+                        pair.Value.Opened = false;
+                        cascadeIds.Add(pair.Key);
+                    }
+
+                    if (cascadeIds.Count > 0 && !DisconnectingAll)
+                    {
+                        _cascadeRestoresScheduled++;
+                    }
+                    else
+                    {
+                        cascadeIds.Clear();
+                    }
+                }
             }
             else
             {
@@ -454,17 +596,20 @@ public sealed class FakeAudioSinkService : IAudioSinkService
         {
             detail = failureDetail ?? "断开失败（连接可能仍在）";
             ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, true, DeviceStatus.DisconnectFailed, detail));
+            ScheduleCascadeRestore(cascadeIds);
             return false;
         }
 
         detail = wasConnected ? "已断开" : "未连接";
         ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, false, DeviceStatus.Disconnected, null));
+        ScheduleCascadeRestore(cascadeIds);
         return true;
     }
 
     /// <inheritdoc />
     public int DisconnectAll()
     {
+        using var scope = SuspendCascadeRestore();
         List<string> ids;
         lock (_sync)
         {
@@ -488,6 +633,29 @@ public sealed class FakeAudioSinkService : IAudioSinkService
     }
 
     /// <inheritdoc />
+    public IDisposable SuspendCascadeRestore()
+    {
+        Interlocked.Increment(ref _cascadeSuppressDepth);
+        return new CascadeSuppressionScope(this);
+    }
+
+    /// <summary>Unblocks every in-flight cascade reopen waiting on <see cref="BlockCascadeReopen"/>.</summary>
+    public void ReleaseCascadeReopen()
+    {
+        TaskCompletionSource<bool>[] gates;
+        lock (_sync)
+        {
+            gates = _cascadeReopenGates.ToArray();
+            _cascadeReopenGates.Clear();
+        }
+
+        foreach (var gate in gates)
+        {
+            gate.TrySetResult(true);
+        }
+    }
+
+    /// <inheritdoc />
     public void Dispose()
     {
         lock (_sync)
@@ -495,7 +663,116 @@ public sealed class FakeAudioSinkService : IAudioSinkService
             _disposeCount++;
         }
 
+        ReleaseCascadeReopen();
         GC.SuppressFinalize(this);
+    }
+
+    private bool DisconnectingAll => Volatile.Read(ref _cascadeSuppressDepth) > 0;
+
+    private void EndCascadeSuppression()
+    {
+        Interlocked.Decrement(ref _cascadeSuppressDepth);
+    }
+
+    private void ScheduleCascadeRestore(List<string> ids)
+    {
+        if (ids.Count == 0)
+        {
+            return;
+        }
+
+        _ = RestoreCascadeAsync(ids);
+    }
+
+    private async Task RestoreCascadeAsync(List<string> ids)
+    {
+        var delay = CascadeRestoreDelay;
+        if (delay > TimeSpan.Zero)
+        {
+            await Task.Delay(delay).ConfigureAwait(false);
+        }
+        else
+        {
+            await Task.Yield();
+        }
+
+        foreach (var id in ids)
+        {
+            if (DisconnectingAll)
+            {
+                lock (_sync)
+                {
+                    _cascadeRestoresSkipped++;
+                }
+
+                continue;
+            }
+
+            TaskCompletionSource<bool>? gate = null;
+            lock (_sync)
+            {
+                if (!_devices.TryGetValue(id, out var device) || !device.Connected)
+                {
+                    _cascadeRestoresSkipped++;
+                    continue;
+                }
+
+                _cascadeRestoreAttempts++;
+                if (BlockCascadeReopen)
+                {
+                    gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _cascadeReopenGates.Add(gate);
+                }
+            }
+
+            if (gate is not null)
+            {
+                await gate.Task.ConfigureAwait(false);
+                lock (_sync)
+                {
+                    _cascadeReopenGates.Remove(gate);
+                }
+            }
+
+            bool reopenSucceeds;
+            string? failureDetail;
+            lock (_sync)
+            {
+                if (!_devices.TryGetValue(id, out var device))
+                {
+                    _cascadeRestoresSkipped++;
+                    continue;
+                }
+
+                reopenSucceeds = CascadeReopenSucceeds;
+                failureDetail = CascadeReopenFailureDetail;
+                device.Opened = reopenSucceeds;
+                device.Connected = reopenSucceeds;
+            }
+
+            if (reopenSucceeds)
+            {
+                lock (_sync)
+                {
+                    _cascadeReopensSucceeded++;
+                }
+
+                ConnectionChanged?.Invoke(new ConnectionStateChange(id, true, DeviceStatus.Connected, null));
+            }
+            else
+            {
+                lock (_sync)
+                {
+                    _cascadeReopenFailures++;
+                }
+
+                ConnectionChanged?.Invoke(new ConnectionStateChange(
+                    id,
+                    false,
+                    DeviceStatus.ConnectFailed,
+                    failureDetail ?? "联动恢复失败"));
+            }
+        }
     }
 
     private void SetClosed(string deviceId)
@@ -555,5 +832,21 @@ public sealed class FakeAudioSinkService : IAudioSinkService
         public bool Block { get; init; }
 
         public TaskCompletionSource<bool>? Gate { get; init; }
+    }
+
+    private sealed class CascadeSuppressionScope : IDisposable
+    {
+        private FakeAudioSinkService? _owner;
+
+        public CascadeSuppressionScope(FakeAudioSinkService owner)
+        {
+            _owner = owner;
+        }
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            owner?.EndCascadeSuppression();
+        }
     }
 }

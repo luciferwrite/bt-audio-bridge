@@ -54,4 +54,12 @@ public interface IAudioSinkService : IDisposable
 
     /// <summary>Disconnects every live device without triggering cascade restore. Returns how many succeeded.</summary>
     int DisconnectAll();
+
+    /// <summary>
+    /// Suspends cascade-restore scheduling and clears pending restore markers until the returned scope
+    /// is disposed. The coordinator wraps "disconnect all" (per-device gated disconnects) in this scope
+    /// so releasing one device does not schedule a cascade reopen for other devices the user also asked
+    /// to disconnect. Nested scopes are supported; the scope is idempotent and thread-safe.
+    /// </summary>
+    IDisposable SuspendCascadeRestore();
 }
