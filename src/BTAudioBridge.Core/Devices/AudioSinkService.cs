@@ -82,7 +82,10 @@ public sealed class AudioSinkService : IAudioSinkService
 
     public event Action<string>? DeviceLost;
 
-    /// <summary>连接状态变化；Detail 只在断开失败等场景携带中文失败原因。</summary>
+    /// <summary>
+    /// 连接状态变化；ConnectFailed/DisconnectFailed 的 Detail 携带中文失败原因，
+    /// Unsupported 的 Detail 携带固定说明，供界面直接展示。
+    /// </summary>
     public event Action<ConnectionStateChange>? ConnectionChanged;
 
     /// <summary>枚举结束（可能一个设备都没有）</summary>
@@ -239,13 +242,16 @@ public sealed class AudioSinkService : IAudioSinkService
         }
         catch (Exception ex)
         {
-            AppLog.Write($"创建连接对象失败：{ex.GetType().Name}: {ex.Message}");
+            var reason = $"{ex.GetType().Name}: {ex.Message}";
+            AppLog.Write($"创建连接对象失败：{reason}");
+            ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, false, DeviceStatus.ConnectFailed, reason));
             return false;
         }
 
         if (connection is null)
         {
             AppLog.Write("设备不支持音频接收（可能缺少 A2DP Sink 角色）。");
+            ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, false, DeviceStatus.Unsupported, "此设备不支持音频接收"));
             return false;
         }
 
@@ -290,16 +296,18 @@ public sealed class AudioSinkService : IAudioSinkService
                 return true;
             }
 
-            AppLog.Write($"连接失败 {Display(deviceId)}：{DescribeFailure(result)}");
+            var reason = DescribeFailure(result);
+            AppLog.Write($"连接失败 {Display(deviceId)}：{reason}");
             Drop(deviceId);
-            ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, false, DeviceStatus.ConnectFailed, null));
+            ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, false, DeviceStatus.ConnectFailed, reason));
             return false;
         }
         catch (Exception ex)
         {
-            AppLog.Write($"连接时出错 {Display(deviceId)}：{ex.GetType().Name}: {ex.Message}");
+            var reason = $"{ex.GetType().Name}: {ex.Message}";
+            AppLog.Write($"连接时出错 {Display(deviceId)}：{reason}");
             Drop(deviceId);
-            ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, false, DeviceStatus.ConnectFailed, null));
+            ConnectionChanged?.Invoke(new ConnectionStateChange(deviceId, false, DeviceStatus.ConnectFailed, reason));
             return false;
         }
     }
