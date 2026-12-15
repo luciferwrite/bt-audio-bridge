@@ -20,11 +20,11 @@ namespace BTAudioBridge;
 
 /// <summary>
 /// Application shell: command-line handling (<c>--minimized</c> / <c>--exit</c>), single-instance
-/// mutex + show/exit events, tray icon, startup registration reconciliation, orderly shutdown and
-/// crash/session-ending handling. The settings window visual is a Task 9 placeholder
-/// (<see cref="MainWindow"/>); the shell owns its show/hide-to-tray lifecycle and the app's
-/// <see cref="SetStartupEnabled"/> / <see cref="ShowSettings"/> entry points used by the tray and by
-/// Task 10's window.
+/// mutex + show/exit events, tray icon, startup registration reconciliation, theme following, orderly
+/// shutdown and crash/session-ending handling. The settings window (<see cref="MainWindow"/>) binds
+/// the coordinator; the shell owns its show/hide-to-tray lifecycle, the
+/// <see cref="SetStartupEnabled"/> / <see cref="ShowSettings"/> entry points used by the tray and the
+/// window, and the lifetime of <see cref="ThemeManager"/> (initialized at startup, disposed on exit).
 /// </summary>
 public partial class App : Application
 {
@@ -57,6 +57,7 @@ public partial class App : Application
     private DeviceCoordinator? _coordinator;
     private MainWindow? _window;
     private TrayIcon? _tray;
+    private ThemeManager? _themeManager;
 
     private bool _startWithWindows;
     private bool _primaryInstance;
@@ -189,7 +190,7 @@ public partial class App : Application
     /// actually took effect, persists it to settings and synchronizes the tray menu and the window's
     /// toggle. If the registry write is blocked (policy/security software), the UI is returned to the
     /// actual state and false/false is returned accordingly. Must be called on the UI thread (the tray
-    /// and placeholder window already are); non-UI callers are marshalled.
+    /// and settings window already are); non-UI callers are marshalled.
     /// </summary>
     public bool SetStartupEnabled(bool enabled)
     {
@@ -367,6 +368,7 @@ public partial class App : Application
                 _window = null;
             }
 
+            DisposeThemeManager();
             DisposeServices();
             ReleaseInstanceResources();
 
@@ -424,6 +426,13 @@ public partial class App : Application
         _primaryInstance = true;
         AppLog.Write($"蓝牙声桥启动（--minimized={(startMinimized ? "是" : "否")}）");
 
+        // Follow the Windows app theme before any window is created (App.xaml starts on Light.xaml).
+        // The manager reads HKCU\...\Themes\Personalize\AppsUseLightTheme and swaps the merged theme
+        // dictionary; SystemEvents.UserPreferenceChanged keeps it in sync while the app runs.
+        _themeManager = new ThemeManager();
+        _themeManager.Initialize();
+        _themeManager.ThemeChanged += OnThemeChanged;
+
         // Create the show/exit events and start the listener before anything slow (audio enumeration,
         // startup registry access) so a second instance or --exit arriving during startup is queued
         // instead of lost.
@@ -456,6 +465,9 @@ public partial class App : Application
         _coordinator.PropertyChanged += OnCoordinatorPropertyChanged;
 
         _window = new MainWindow(_coordinator, _startWithWindows, OnStartupToggleRequested);
+        // The window is created after the theme manager, so seed its DWM title-bar mode from the
+        // theme actually applied (Live theme changes arrive through OnThemeChanged).
+        _window.ApplyTitleBarTheme(_themeManager?.IsDark == true);
         _tray = CreateTray();
         UpdateTrayState();
 
@@ -819,7 +831,7 @@ public partial class App : Application
 
     private void OnStartupToggleRequested(bool enabled)
     {
-        // Called from the placeholder window's toggle (UI thread). SetStartupEnabled reads the state
+        // Called from the settings window's 开机自启 toggle (UI thread). SetStartupEnabled reads the state
         // actually in effect, updates settings/tray and calls window.SetStartupState(actual), so a
         // blocked registry write snaps the toggle back instead of lying.
         SetStartupEnabled(enabled);
@@ -996,6 +1008,67 @@ public partial class App : Application
             {
                 AppLog.Write($"关闭应用失败：{ex.GetType().Name}: {ex.Message}");
             }
+        }
+    }
+
+    /// <summary>
+    /// Unsubscribes the theme manager from <see cref="SystemEvents.UserPreferenceChanged"/>. Called from
+    /// <see cref="OnExit"/> (every exit path) and idempotent; a null manager (helper/second instance or
+    /// a startup failure before theme initialization) is a no-op.
+    /// </summary>
+    private void DisposeThemeManager()
+    {
+        var themeManager = _themeManager;
+        _themeManager = null;
+        if (themeManager is null)
+        {
+            return;
+        }
+
+        try
+        {
+            themeManager.ThemeChanged -= OnThemeChanged;
+            themeManager.Dispose();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"释放主题管理器失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Mirrors a live system theme change onto window chrome that WPF does not theme through resources
+    /// (the DWM title bar). <see cref="ThemeManager"/> raises this on the UI thread; the marshal is a
+    /// defensive fallback. Window creation seeds the same state from <see cref="ThemeManager.IsDark"/>.
+    /// </summary>
+    private void OnThemeChanged(bool dark)
+    {
+        if (_exiting)
+        {
+            return;
+        }
+
+        if (!Dispatcher.CheckAccess())
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(new Action(() => OnThemeChanged(dark)));
+            }
+            catch (Exception ex)
+            {
+                AppLog.Write($"调度标题栏主题更新失败：{ex.GetType().Name}: {ex.Message}");
+            }
+
+            return;
+        }
+
+        try
+        {
+            _window?.ApplyTitleBarTheme(dark);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Write($"更新标题栏主题失败：{ex.GetType().Name}: {ex.Message}");
         }
     }
 
