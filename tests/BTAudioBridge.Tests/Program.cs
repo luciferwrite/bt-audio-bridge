@@ -13,6 +13,7 @@ internal static class Program
 
         var runner = new TestRunner();
         SmokeTests.Register(runner);
+        SettingsTests.Register(runner);
         return await runner.RunAsync(args.FirstOrDefault(a => !a.StartsWith("--")));
     }
 }
