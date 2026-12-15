@@ -799,18 +799,18 @@ git commit -m "feat: add device row view model and auto-connect coordinator"
 - Produces: `App` 启动参数 `--minimized`/`--exit`；`TrayIcon(icon, callbacks)`；`WpfDispatcher(Dispatcher)` 实现 `IUiDispatcher`；`MainWindow(DeviceCoordinator, bool startWithWindows, Action<bool> onStartupToggleRequested)`（占位窗，Task 10 替换视觉）；`App.ShowSettings()` 供托盘调用。
 - Consumes: Core 全部；`StartupManager`；`JsonSettingsStore`；`DeviceCoordinator`；`AppLog`；`AudioSinkService`；`DeviceVolumeService`；`CoreAudioSessionSource`。
 
-- [ ] **Step 1: 生成图标与 App 工程**
+- [x] **Step 1: 生成图标与 App 工程**
 
 `tools/make_icon.py`：用 Pillow 画 256×256 圆角蓝底 + 白色手机/声波图形，保存多尺寸 `Assets/app.ico`（16/20/24/32/40/48/64/128/256），同时可导出 256 PNG 供 README；使用可用 Python/Pillow（若没有 Pillow，安装/改用 System.Drawing 生成，不阻塞）。App csproj：`WinExe`、`net10.0-windows10.0.19041.0`、`UseWPF=true`、`UseWindowsForms=true`、`ImplicitUsings=disable`、`Nullable=enable`、`ApplicationIcon=Assets\app.ico`、`ApplicationManifest=app.manifest`、`Version=1.0.0`、`ProjectReference` Core、`Content Include="Assets\app.ico" CopyToOutputDirectory="PreserveNewest"`。`app.manifest` 声明 PerMonitorV2、Windows 10/11 兼容、`asInvoker`（不请求管理员）。将 App 加入 `BTAudioBridge.slnx`。
 
-- [ ] **Step 2: 托盘与单实例基础设施**
+- [x] **Step 2: 托盘与单实例基础设施**
 
 `TrayIcon` 封装 WinForms `NotifyIcon`：
 - 构造：icon、回调 `onOpen`、`onDisconnectAll`、`onStartupChanged(bool)`、`onOpenLog`、`onExit`；右键菜单项“打开设置（默认）”“全部断开”“开机自启（复选）”“打开日志”“退出”；左键单击 `onOpen`；`Update(bool canDisconnectAll, bool startWithWindows, string tooltip)` 同步菜单 Enabled/Checked 与 Tooltip；`Dispose` 移除图标。
 - `WpfDispatcher`：构造接收 `System.Windows.Threading.Dispatcher`；`Post(Action)` 用 `BeginInvoke`；若已 shutdown 忽略。
 - 单实例：`App.OnStartup` 先处理 `--exit`（发 `Local\BTAudioBridge.ExitRequest` 事件，等 Mutex 最多 10 秒后按结果退出，不创建 UI）；再创建 Mutex `Local\BTAudioBridge.SingleInstance`；非首个实例：若参数含 `--minimized` 直接退出，否则发 `Local\BTAudioBridge.ShowWindow` 后退出。首个实例创建事件句柄，起后台线程同时等待 Show/Exit 事件；Show 到 UI 线程 `ShowSettings()`；Exit 到 UI 线程 `ExitApp()`。事件名/互斥体名集中常量。
 
-- [ ] **Step 3: App 启动/退出编排**
+- [x] **Step 3: App 启动/退出编排**
 
 `App.OnStartup`：
 1. 处理 `--exit`/单实例（如上）。
@@ -822,7 +822,7 @@ git commit -m "feat: add device row view model and auto-connect coordinator"
 7. 开机自启 UI：App 持有实际状态；`SetStartupEnabled(bool)` 调 `startup.SetEnabled(enabled)`，再处理返回/实际状态，保存 settings，更新托盘与窗口；若写入失败，回读 `IsEnabled` 并让 UI 显示实际值。`OpenLog()` 用默认程序打开 `AppLog.FilePath`；`OpenBluetoothSettings()` 启动 `ms-settings:bluetooth`。
 8. 崩溃与关机处理：挂 `DispatcherUnhandledException` 与 `AppDomain.CurrentDomain.UnhandledException`，写 `AppLog` 并尽量弹一条最小提示/保持托盘可恢复，不让进程无声消失；订阅 `Microsoft.Win32.SystemEvents.SessionEnding`，关机/注销时走清理（至少取消自动连接、保存设置），不阻塞系统关机。无管理员权限、不写 HKLM。
 
-- [ ] **Step 4: 构建、运行与生命周期验证**
+- [x] **Step 4: 构建、运行与生命周期验证**
 
 Run:
 ```powershell
@@ -838,7 +838,7 @@ Start-Process $exe --minimized   # 第二个 --minimized 应快速退出
 
 Expected: 启动不弹窗；第二个 `--minimized` 不弹窗且很快退出；`--exit` 后进程退出；日志写入；无未处理异常。启动/退出/单实例还可写入 `scripts/smoke.ps1` 自动化。
 
-- [ ] **Step 5: 提交**
+- [x] **Step 5: 提交**
 
 ```bash
 git add src/BTAudioBridge BTAudioBridge.slnx tools/make_icon.py scripts/smoke.ps1
