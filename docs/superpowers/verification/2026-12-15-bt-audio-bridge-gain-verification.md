@@ -2,7 +2,8 @@
 
 - 日期：2026-12-15
 - 版本：**1.1.0**（win-x64 自包含）
-- 功能提交：`81c12bd`（Core 端点增益）、`d43b826`（协调器/调度器）、`99a5de8`（设置窗口手动 dB 输入）；G4 版本/文档提交与最终 zip 见 `git log` 最新
+- 功能提交：`81c12bd`（Core 端点增益）、`d43b826`（协调器/调度器）、`99a5de8`（设置窗口手动 dB 输入）、`bd4f864`（版本/README/本报告/计划）；最终合并/发布提交见 `git log` 最新
+- 发布包：`dist/BTAudioBridge-1.1.0-win-x64.zip`（284 个条目 / **75,194,415 字节**）；`dist/BTAudioBridge` 284 个文件 / 约 181.3 MB
 - 设计：`docs/superpowers/specs/2026-12-15-bt-audio-bridge-gain-design.md`
 - 计划：`docs/superpowers/plans/2026-12-15-bt-audio-bridge-gain.md`
 - 基线：v1.0.0 验证报告 `2026-12-15-bt-audio-bridge-verification.md`
