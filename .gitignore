@@ -1,0 +1,17 @@
+# Build output
+bin/
+obj/
+dist/
+artifacts/
+*.user
+*.suo
+
+# Local tooling / research
+.tools/
+.research/
+.superpowers/
+
+# Test and diagnostic output
+TestResults/
+*.log
+*.tmp
