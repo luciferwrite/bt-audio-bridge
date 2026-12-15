@@ -78,7 +78,13 @@ public partial class MainWindow : Window
             Show();
         }
 
-        WindowState = WindowState.Normal;
+        // 最小化到托盘后 WindowState 仍是 Minimized；必须等 Show 之后再把 Minimized→Normal，
+        // WPF 才会真正恢复原生窗口（在隐藏期间直接设 Normal 只改托管属性，再次 Show 仍是最小化）。
+        if (WindowState != WindowState.Normal)
+        {
+            WindowState = WindowState.Normal;
+        }
+
         Activate();
     }
 
@@ -89,11 +95,6 @@ public partial class MainWindow : Window
     {
         ShowInTaskbar = false;
         Hide();
-        if (WindowState == WindowState.Minimized)
-        {
-            // 隐藏期间恢复为 Normal，下次 ShowFromTray 不会以最小化状态出现。
-            WindowState = WindowState.Normal;
-        }
     }
 
     /// <summary>

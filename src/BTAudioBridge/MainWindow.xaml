@@ -6,7 +6,7 @@
         Icon="Assets/app.ico"
         Width="600" Height="560"
         MinWidth="560" MinHeight="480"
-        ResizeMode="NoResize"
+        ResizeMode="CanMinimize"
         WindowStartupLocation="CenterScreen"
         ShowInTaskbar="False"
         Background="{DynamicResource BackgroundBrush}"
@@ -22,7 +22,9 @@
         状态文本、自动连接开关、主操作、↻ 重连、逐设备音量与提示）、空状态、页脚（开机自启、全部断开、
         打开蓝牙设置、托盘提示）。DataContext 是 DeviceCoordinator，所有绑定均为 OneWay；用户操作由
         code-behind 调 Coordinator 的命令方法完成。颜色全部走 DynamicResource，ThemeManager 切换
-        Light.xaml/Dark.xaml 时即时生效。标准标题栏；关闭/最小化由 code-behind 隐藏到托盘。
+        Light.xaml/Dark.xaml 时即时生效。窗口固定 600×560、不可调整大小；用 CanMinimize（而不是
+        NoResize，后者会连标题栏最小化按钮一起隐藏）保留标准的最小化+关闭按钮；关闭/最小化由
+        code-behind 隐藏到托盘。
     -->
     <Grid Margin="26,22,26,20">
         <Grid.RowDefinitions>
