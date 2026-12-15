@@ -5,6 +5,7 @@
 - 版本：**1.0.0**（win-x64，自包含发布，目标机器无需安装 .NET）
 - 平台：Windows 10 2004（build 19041）及以上 / Windows 11，x64
 - 许可：MIT（见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）
+- 仓库：<https://github.com/luciferwrite/bt-audio-bridge>
 
 ![设置窗口（浅色主题，真实红米已自动连接）](docs/superpowers/verification/task12-settings-window-connected.png)
 

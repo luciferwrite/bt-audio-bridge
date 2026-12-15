@@ -69,7 +69,7 @@ Task 11 的完整安装/卸载安全验证记录在 `task-11-report.md`；final-
 |---|---|---|
 | 系统重启 | `LastBootUpTime=2026-12-15 20:43:23` | `evidence-task12-post-reboot.txt` |
 | 登录后自动启动 | app.log 20:45:33 `蓝牙声桥启动（--minimized=是）`；20:45:33 `开机自启：已开启`；20:45:34 `以 --minimized 启动：只显示托盘图标，不显示设置窗口`；用户确认托盘自动出现、无窗口 | app.log；用户确认 |
-| 开机自启注册 | HKCU Run=`"C:\Users\13393\AppData\Local\Programs\BTAudioBridge\BTAudioBridge.exe" --minimized`；StartupApproved=`02 00 00 00 00 00 00 00 00 00 00 00`（未禁用）；安装 exe 存在；快捷方式指向安装 exe | `evidence-task12-post-reboot.txt` |
+| 开机自启注册 | HKCU Run=`"%LOCALAPPDATA%\Programs\BTAudioBridge\BTAudioBridge.exe" --minimized`（实际为用户本机完整路径）；StartupApproved=`02 00 00 00 00 00 00 00 00 00 00 00`（未禁用）；安装 exe 存在；快捷方式指向安装 exe | `evidence-task12-post-reboot.txt` |
 | 自动连接 | 红米 20:45:36 自动连接成功并映射（20:45:37 读回 100%）；OPPO 20:45:41/20:46:02 两次失败（0x8007001F），用户解锁/手动操作后 20:46:27 连接成功，20:46:28 映射读回 100% | app.log；用户确认 |
 | 重启后可用性 | 用户确认托盘右键菜单可用、从托盘打开设置正常、“打开蓝牙设置”正常、手机音量键与默认输出切换“全部正常”；音频播放/独立音量沿用此前确认 | 用户确认 |
 

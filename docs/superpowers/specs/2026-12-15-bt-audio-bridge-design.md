@@ -4,7 +4,7 @@
 - 状态：待评审
 - 产品名：蓝牙声桥（暂定，英文代号 BTAudioBridge）
 - 目标机器：用户当前这台 Windows 11 笔记本
-- 项目目录：`E:\deepseek工作区\自我进化\bt-audio-bridge`
+- 项目目录：`bt-audio-bridge`（配合 `using-git-worktrees` 使用独立 worktree）
 
 ## 1. 为什么做
 
